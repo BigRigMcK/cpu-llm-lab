@@ -29,23 +29,28 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="CPU LLM Cluster Lab")
 
-CURATED_GGUF_CANDIDATES = [
-    {"repo": "unsloth/Qwen3.5-35B-A3B-GGUF", "file": "Qwen3.5-35B-A3B-Q4_K_M.gguf", "params": "35B (MoE 3B active)", "ram_gb": 22.5, "tier": "MoE Flagship"},
-    {"repo": "bartowski/Qwen2.5-32B-Instruct-GGUF", "file": "Qwen2.5-32B-Instruct-Q4_K_M.gguf", "params": "32B Dense", "ram_gb": 21.0, "tier": "Heavy Reasoning"},
-    {"repo": "bartowski/Mistral-Small-24B-Instruct-2501-GGUF", "file": "Mistral-Small-24B-Instruct-2501-Q4_K_M.gguf", "params": "24B Dense", "ram_gb": 15.8, "tier": "Balanced Dense"},
-    {"repo": "bartowski/gemma-2-27b-it-GGUF", "file": "gemma-2-27b-it-Q4_K_M.gguf", "params": "27B Dense", "ram_gb": 17.5, "tier": "General Purpose"},
-    {"repo": "bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF", "file": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf", "params": "32B Reasoning", "ram_gb": 21.0, "tier": "Deep Reasoning"},
-    {"repo": "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF", "file": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf", "params": "14B Code", "ram_gb": 9.8, "tier": "Coding"},
-    {"repo": "bartowski/Phi-4-GGUF", "file": "phi-4-Q4_K_M.gguf", "params": "14B Dense", "ram_gb": 9.6, "tier": "Logic & Math"},
-    {"repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", "file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", "params": "8B Dense", "ram_gb": 5.5, "tier": "Fast Interactive"},
-    {"repo": "bartowski/Qwen2.5-7B-Instruct-GGUF", "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "params": "7B Dense", "ram_gb": 5.1, "tier": "Fast Interactive"},
-    {"repo": "bartowski/gemma-2-9b-it-GGUF", "file": "gemma-2-9b-it-Q4_K_M.gguf", "params": "9B Dense", "ram_gb": 6.2, "tier": "Fast General"},
-    {"repo": "bartowski/Llama-3.2-3B-Instruct-GGUF", "file": "Llama-3.2-3B-Instruct-Q8_0.gguf", "params": "3B Dense", "ram_gb": 3.6, "tier": "Ultra-Fast"},
-    {"repo": "bartowski/Qwen2.5-1.5B-Instruct-GGUF", "file": "Qwen2.5-1.5B-Instruct-Q8_0.gguf", "params": "1.5B Dense", "ram_gb": 1.9, "tier": "Smoke Test"}
-]
+MODALITY_PIPELINES = {
+    "chat": ["text-generation"],
+    "image": ["image-text-to-text", "text-to-image", "image-to-text"],
+    "video": ["video-text-to-text", "text-to-video", "image-to-video"],
+}
+
+MODALITY_FALLBACK_QUERIES = {
+    "chat": ["instruct gguf", "chat gguf"],
+    "image": ["vision gguf", "vl gguf", "flux gguf"],
+    "video": ["video gguf", "vl gguf", "wan gguf"],
+}
 
 @app.get("/api/nodes/{node_name}/recommendations")
-async def get_node_recommendations(node_name: str):
+async def get_node_recommendations(
+    node_name: str,
+    modality: str = "chat",
+    ctx_size: int = 4096,
+):
+    modality_key = modality.lower().strip()
+    if modality_key not in MODALITY_PIPELINES:
+        raise HTTPException(status_code=400, detail="Modality must be chat, image, or video")
+
     nodes = await api_cluster_nodes()
     node = next((n for n in nodes if n["name"] == node_name), None)
     if not node:
@@ -53,35 +58,126 @@ async def get_node_recommendations(node_name: str):
 
     hw = node.get("hardware", {})
     free_ram = float(hw.get("avail_ram_gb", 0))
+    cores = int(hw.get("physical_cores", 8))
     simd_flags = [f.upper() for f in hw.get("simd_flags", [])]
     has_avx2 = "AVX2" in simd_flags
+    has_avx512 = any("AVX512" in f for f in simd_flags)
 
-    # Reserve ~2.5 GB overhead for OS + KV cache
-    usable_ram = max(0.0, free_ram - 2.5)
-    recommended = []
+    # Reserve ~15% (min 2.5 GB) for OS + KV cache overhead so node never OOMs
+    max_usable_ram = max(0.5, min(free_ram - 2.5, free_ram * 0.85))
+    speed_mult = 1.35 if has_avx512 else (1.0 if has_avx2 else 0.65)
 
-    for item in CURATED_GGUF_CANDIDATES:
-        if item["ram_gb"] <= usable_ram:
-            file_name = item["file"] if has_avx2 else item["file"].replace("Q4_K_M", "Q4_0")
-            est_tps = round((18.0 if "MoE" in item["params"] else 65.0 / max(1.5, item["ram_gb"])), 1)
-            recommended.append({
-                **item,
-                "file": file_name,
-                "quant": "Q4_K_M" if has_avx2 else "Q4_0 (Legacy CPU)",
-                "ram_utilization_pct": round((item["ram_gb"] / max(1.0, free_ram)) * 100, 1),
-                "est_tok_per_sec": est_tps,
-                "recommended_threads": hw.get("physical_cores", 8)
-            })
+    api = HfApi(token=os.getenv("HF_TOKEN") or None)
+    candidate_repos = []
+    seen_repos = set()
 
-    recommended.sort(key=lambda x: x["ram_gb"], reverse=True)
+    # 1. Query Hugging Face live by modality pipeline tags + GGUF filter
+    for p_tag in MODALITY_PIPELINES[modality_key]:
+        try:
+            for m in api.list_models(filter=["gguf", p_tag], sort="downloads", limit=30):
+                if m.id not in seen_repos:
+                    seen_repos.add(m.id)
+                    candidate_repos.append((m.id, getattr(m, "downloads", 0) or 0, p_tag))
+        except Exception:
+            continue
+
+    # 2. Supplement with keyword + GGUF searches if fewer than 25 candidate repos found
+    if len(candidate_repos) < 25:
+        for q in MODALITY_FALLBACK_QUERIES[modality_key]:
+            try:
+                for m in api.list_models(search=q, filter="gguf", sort="downloads", limit=25):
+                    if m.id not in seen_repos:
+                        seen_repos.add(m.id)
+                        candidate_repos.append((m.id, getattr(m, "downloads", 0) or 0, modality_key))
+            except Exception:
+                continue
+
+    # Sort by download popularity so we evaluate top community GGUF repos first
+    candidate_repos.sort(key=lambda x: x[1], reverse=True)
+
+    recommendations = []
+    preferred_quants = ("Q4_K_M", "Q4_K_S", "Q5_K_M", "Q8_0") if has_avx2 else ("Q4_0", "Q4_1", "Q8_0", "Q4_K_M")
+
+    # 3. Inspect real GGUF file sizes & quantization metadata against this node's RAM & SIMD
+    for repo_id, downloads, p_tag in candidate_repos:
+        if len(recommendations) >= 10:
+            break
+        try:
+            info = api.model_info(repo_id=repo_id, files_metadata=True)
+        except Exception:
+            continue
+
+        gguf_files = []
+        mmproj_files = []
+
+        for s in (info.siblings or []):
+            fname = s.rfilename
+            if not fname.lower().endswith(".gguf"):
+                continue
+            if "mmproj" in fname.lower():
+                mmproj_files.append(fname)
+                continue
+            size_gb = round((s.size or 0) / (1024 ** 3), 2)
+            if size_gb > 0.15:
+                gguf_files.append((fname, size_gb))
+
+        if not gguf_files:
+            continue
+
+        # Score candidate files in this repo by hardware quant match and RAM fit
+        best_choice = None
+        for fname, size_gb in gguf_files:
+            kv_overhead_gb = round(0.6 + (ctx_size / 4096.0) * (0.35 + size_gb * 0.05), 2)
+            total_req_ram = round(size_gb + kv_overhead_gb, 2)
+
+            if total_req_ram > max_usable_ram:
+                continue
+
+            q_match = re.search(r"(Q\d_[A-Z0-9_]+|IQ\d_[A-Z0-9_]+|F16|BF16)", fname, re.IGNORECASE)
+            quant = q_match.group(1).upper() if q_match else "GGUF"
+
+            # Rank quantization match for this CPU's SIMD capabilities
+            quant_rank = 0
+            for idx, pq in enumerate(preferred_quants):
+                if pq in quant:
+                    quant_rank = len(preferred_quants) - idx
+                    break
+
+            # Favor largest model/quant that comfortably fits this node's RAM
+            fit_score = (quant_rank * 100) + total_req_ram
+            if best_choice is None or fit_score > best_choice["_score"]:
+                est_tps = round(max(0.2, (28.0 / max(1.0, size_gb)) * (cores / 8.0) * speed_mult), 1)
+                fit_label = "OPTIMAL" if total_req_ram <= free_ram * 0.70 else "TIGHT"
+                if mmproj_files:
+                    fit_label += " + MMPROJ"
+
+                best_choice = {
+                    "_score": fit_score,
+                    "repo": repo_id,
+                    "file": fname,
+                    "params": f"{quant} • ↓{downloads:,}",
+                    "tier": f"{fit_label} ({p_tag})",
+                    "ram_gb": total_req_ram,
+                    "ram_utilization_pct": round((total_req_ram / max(1.0, free_ram)) * 100, 1),
+                    "est_tok_per_sec": est_tps,
+                    "recommended_threads": cores,
+                    "mmproj_file": mmproj_files[0] if mmproj_files else None,
+                }
+
+        if best_choice:
+            best_choice.pop("_score", None)
+            recommendations.append(best_choice)
+
+    # Sort final top 10 by total required RAM (largest capable models for this node first)
+    recommendations.sort(key=lambda x: x["ram_gb"], reverse=True)
+
     return {
         "node": node_name,
+        "modality": modality_key,
         "free_ram_gb": free_ram,
         "avx2": has_avx2,
-        "recommendations": recommended[:10]
+        "recommendations": recommendations[:10],
     }
-
-
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
