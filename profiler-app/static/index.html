@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CPU LLM Cluster Lab</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+    h1, h2, h3 { color: #38bdf8; margin-top: 0; }
+    .tabs { display: flex; gap: 10px; margin-bottom: 20px; border-bottom: 1px solid #334155; padding-bottom: 10px; }
+    .tab-btn { background: #1e293b; color: #cbd5e1; border: 1px solid #334155; padding: 8px 16px; border-radius: 6px; cursor: pointer; }
+    .tab-btn.active { background: #0284c7; color: white; border-color: #38bdf8; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; }
+    .ok { background: #065f46; color: #6ee7b7; }
+    .err { background: #7f1d1d; color: #fca5a5; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; background: #1e293b; }
+    th, td { border: 1px solid #334155; padding: 8px 10px; text-align: left; font-size: 13px; }
+    th { background: #0f172a; color: #38bdf8; }
+    input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: white; cursor: pointer; font-weight: 600; }
+    button.danger { background: #991b1b; border-color: #ef4444; color: white; cursor: pointer; }
+    .row-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <h1>CPU LLM Cluster Lab — Modular Orchestrator</h1>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab('cluster', this)">1. Cluster Nodes & Modular Servers</button>
+    <button class="tab-btn" onclick="showTab('hf', this)">2. Hugging Face GGUF Researcher</button>
+    <button class="tab-btn" onclick="showTab('exp', this)">3. Zero-Timeout Telemetry & Experiments</button>
+  </div>
+
+  <!-- TAB 1: CLUSTER NODES & DYNAMIC SPAWNER -->
+  <div id="tab-cluster" class="panel active">
+    <h2>Connected Linux Nodes</h2>
+    <div id="nodes-grid" class="grid"></div>
+
+    <div class="card">
+      <h3>Launch Modular llama-server Instance on Any Node</h3>
+      <div class="row-form">
+        <select id="launch-node" onchange="updateModelDropdown()"></select>
+        <select id="launch-file"></select>
+        <input id="launch-alias" placeholder="Model Alias in Open-WebUI" size="26" />
+        <input id="launch-port" type="number" placeholder="Port (auto)" style="width:110px" />
+        <input id="launch-threads" type="number" placeholder="Threads (auto)" style="width:120px" />
+        <input id="launch-ctx" type="number" value="4096" style="width:100px" title="Context Size" />
+        <button class="primary" onclick="launchServer()">Start Server & Register</button>
+      </div>
+    </div>
+
+    <h2 style="margin-top:24px">Active Model Endpoints (Exposed to Open-WebUI)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Node</th><th>Open-WebUI Model Alias</th><th>Endpoint URL</th><th>Health</th><th>Runtime Flags</th><th>Action</th>
+        </tr>
+      </thead>
+      <tbody id="endpoints-body"></tbody>
+    </table>
+  </div>
+
+  <!-- TAB 2: HUGGING FACE RESEARCHER -->
+  <div id="tab-hf" class="panel">
+    <div class="card">
+      <h3>Search Hugging Face GGUF Repositories</h3>
+      <div class="row-form">
+        <input id="hf-query" value="Qwen2.5-7B-Instruct-GGUF" size="35" />
+        <button class="primary" onclick="searchHF()">Search GGUF Repos</button>
+      </div>
+      <div id="hf-results" style="margin-top:14px"></div>
+      <div id="hf-inspect" style="margin-top:14px"></div>
+    </div>
+  </div>
+
+  <!-- TAB 3: TELEMETRY -->
+  <div id="tab-exp" class="panel">
+    <h2>Inference Speed & Prefill Telemetry (30+ Min Safe)</h2>
+    <button class="primary" onclick="loadExperiments()">Refresh Logs</button>
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th><th>Node</th><th>Model</th><th>Prompt Tok</th><th>Gen Tok</th><th>TTFT (s)</th><th>Total (s)</th><th>Gen t/s</th><th>Status</th>
+        </tr>
+      </thead>
+      <tbody id="exp-body"></tbody>
+    </table>
+  </div>
+
+<script>
+let cachedNodes = [];
+
+function showTab(id, btn) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  btn.classList.add('active');
+  if (id === 'exp') loadExperiments();
+}
+
+async function refreshCluster() {
+  const res = await fetch('/api/cluster/nodes');
+  cachedNodes = await res.json();
+  const grid = document.getElementById('nodes-grid');
+  const nodeSel = document.getElementById('launch-node');
+  grid.innerHTML = '';
+  nodeSel.innerHTML = '';
+
+  cachedNodes.forEach(n => {
+    const hw = n.hardware || {};
+    const opt = document.createElement('option');
+    opt.value = n.name;
+    opt.textContent = `${n.name} (${n.host_ip})`;
+    nodeSel.appendChild(opt);
+
+    const files = (hw.local_models || []).map(m => `${m.filename} (${m.size_gb}GB)`).join(', ') || 'None in ./models';
+    grid.innerHTML += `
+      <div class="card">
+        <h3>${n.name} <span class="badge ${n.online ? 'ok' : 'err'}">${n.online ? 'ONLINE' : 'OFFLINE'}</span></h3>
+        <div><b>IP:</b> ${n.host_ip} (${n.role})</div>
+        <div><b>CPU:</b> ${hw.cpu_model || 'N/A'}</div>
+        <div><b>Cores / NUMA:</b> ${hw.physical_cores || '?'} physical / ${hw.numa_nodes || '?'} NUMA</div>
+        <div><b>SIMD:</b> ${(hw.simd_flags || []).join(', ') || 'None'}</div>
+        <div><b>RAM:</b> ${hw.avail_ram_gb || 0} GB free / ${hw.total_ram_gb || 0} GB total</div>
+        <div><b>Rec Quant:</b> ${hw.recommended_quant || 'N/A'}</div>
+        <div style="margin-top:6px;font-size:12px;color:#94a3b8"><b>Local GGUFs:</b> ${files}</div>
+      </div>`;
+  });
+  updateModelDropdown();
+  loadEndpoints();
+}
+
+function updateModelDropdown() {
+  const nodeName = document.getElementById('launch-node').value;
+  const node = cachedNodes.find(n => n.name === nodeName);
+  const fileSel = document.getElementById('launch-file');
+  fileSel.innerHTML = '';
+  const models = (node && node.hardware && node.hardware.local_models) || [];
+  if (!models.length) {
+    fileSel.innerHTML = '<option value="">-- No .gguf files in ./models --</option>';
+    return;
+  }
+  models.forEach(m => {
+    const o = document.createElement('option');
+    o.value = m.filename;
+    o.textContent = `${m.filename} (${m.size_gb} GB)`;
+    fileSel.appendChild(o);
+  });
+  document.getElementById('launch-alias').value = models[0].filename.replace('.gguf', '');
+}
+
+async function launchServer() {
+  const body = {
+    node_name: document.getElementById('launch-node').value,
+    model_file: document.getElementById('launch-file').value,
+    alias: document.getElementById('launch-alias').value,
+    port: parseInt(document.getElementById('launch-port').value) || null,
+    threads: parseInt(document.getElementById('launch-threads').value) || null,
+    ctx_size: parseInt(document.getElementById('launch-ctx').value) || 4096
+  };
+  const r = await fetch('/api/cluster/launch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) { alert('Launch failed: ' + await r.text()); return; }
+  alert('Server started and registered in Open-WebUI!');
+  refreshCluster();
+}
+
+async function loadEndpoints() {
+  const r = await fetch('/api/cluster/endpoints');
+  const eps = await r.json();
+  const tbody = document.getElementById('endpoints-body');
+  tbody.innerHTML = eps.map(e => `
+    <tr>
+      <td>${e.node_name}</td>
+      <td><b>${e.alias}</b></td>
+      <td>${e.url}</td>
+      <td><span class="badge ${e.health === 'ok' ? 'ok' : 'err'}">${e.health}</span></td>
+      <td><code>${e.flags || ''}</code></td>
+      <td><button class="danger" onclick="stopEndpoint(${e.id})">Stop & Remove</button></td>
+    </tr>`).join('');
+}
+
+async function stopEndpoint(id) {
+  await fetch('/api/cluster/stop/' + id, { method: 'POST' });
+  refreshCluster();
+}
+
+async function searchHF() {
+  const q = document.getElementById('hf-query').value;
+  const r = await fetch('/api/hf/search?q=' + encodeURIComponent(q));
+  const list = await r.json();
+  document.getElementById('hf-results').innerHTML = list.map(m =>
+    `<div style="margin:6px 0"><b>${m.id}</b> (↓ ${m.downloads})
+      <button class="primary" onclick="inspectHF('${m.id}')">Inspect Fit</button></div>`
+  ).join('');
+}
+
+async function inspectHF(repoId) {
+  const r = await fetch('/api/hf/inspect?repo_id=' + encodeURIComponent(repoId));
+  const data = await r.json();
+  let rows = data.files.map(f => {
+    const fits = Object.entries(f.node_fit).map(([k, v]) => `<b>${k}:</b> ${v}`).join('<br>');
+    const btns = cachedNodes.map(n =>
+      `<button class="primary" onclick="downloadToNode('${n.name}','${repoId}','${f.filename}')">Download to ${n.name}</button>`
+    ).join(' ');
+    return `<tr><td>${f.filename}</td><td>${f.size_gb} GB</td><td>${fits}</td><td>${btns}</td></tr>`;
+  }).join('');
+  document.getElementById('hf-inspect').innerHTML = `<table><thead><tr><th>File</th><th>Size</th><th>Cluster Fit</th><th>Download</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function downloadToNode(nodeName, repoId, filename) {
+  await fetch('/api/cluster/download', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ node_name: nodeName, repo_id: repoId, filename })
+  });
+  alert(`Downloading ${filename} to ${nodeName} ./models/ in background.`);
+}
+
+async function loadExperiments() {
+  const r = await fetch('/api/experiments');
+  const rows = await r.json();
+  document.getElementById('exp-body').innerHTML = rows.map(x => `
+    <tr>
+      <td>${x.timestamp}</td><td>${x.node_name}</td><td>${x.model_alias}</td>
+      <td>${x.prompt_tokens}</td><td>${x.completion_tokens}</td>
+      <td>${x.ttft_sec}s</td><td>${x.total_sec}s</td><td><b>${x.tokens_per_sec}</b></td>
+      <td>${x.status} ${x.error_detail || ''}</td>
+    </tr>`).join('');
+}
+
+refreshCluster();
+</script>
+</body>
+</html>

@@ -1,0 +1,61 @@
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    profiles: ["central"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${WEBUI_PORT}:8080"
+    environment:
+      - OPENAI_API_BASE_URLS=http://profiler-hub:8090/v1
+      - OPENAI_API_KEYS=sk-local-lab
+      - ENABLE_OLLAMA_API=false
+      - AIOHTTP_CLIENT_TIMEOUT=${AIOHTTP_CLIENT_TIMEOUT}
+      - AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST=30
+      - WEBUI_NAME=CPU LLM Cluster Lab
+    volumes:
+      - ./data/open-webui:/app/backend/data
+    depends_on:
+      - profiler-hub
+
+  profiler-hub:
+    build: ./profiler-app
+    container_name: profiler-hub
+    profiles: ["central"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PROFILER_PORT}:8090"
+    environment:
+      - ROLE=central
+      - MODELS_DIR=/models
+      - DATA_DIR=/data
+    volumes:
+      - ./models:/models
+      - ./data:/data
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  worker-agent:
+    build: ./profiler-app
+    container_name: llama-worker-agent
+    profiles: ["worker"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PROFILER_PORT}:8090"
+    environment:
+      - ROLE=worker
+      - MODELS_DIR=/models
+      - DATA_DIR=/data
+    volumes:
+      - ./models:/models
+      - ./data:/data
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /var/run/docker.sock:/var/run/docker.sock
