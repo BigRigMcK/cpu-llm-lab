@@ -1,0 +1,13 @@
+use_default_settings: true
+
+server:
+  secret_key: "change-this-to-a-random-hex-string"
+  limiter: false
+  image_proxy: true
+
+search:
+  safe_search: 0
+  autocomplete: "duckduckgo"
+  formats:
+    - html
+    - json
