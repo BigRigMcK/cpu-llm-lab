@@ -31,13 +31,13 @@ app = FastAPI(title="CPU LLM Cluster Lab")
 
 MODALITY_PIPELINES = {
     "chat": ["text-generation"],
-    "image": ["image-text-to-text", "text-to-image", "image-to-text"],
+    "image": ["text-to-image", "image-to-image", "image-text-to-image"],
     "video": ["video-text-to-text", "text-to-video", "image-to-video"],
 }
 
 MODALITY_FALLBACK_QUERIES = {
     "chat": ["instruct gguf", "chat gguf"],
-    "image": ["vision gguf", "vl gguf", "flux gguf"],
+    "image": ["flux gguf", "sdxl gguf", "qwen image gguf"],
     "video": ["video gguf", "vl gguf", "wan gguf"],
 }
 
