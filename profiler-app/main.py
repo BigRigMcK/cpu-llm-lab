@@ -46,9 +46,14 @@ CURATED_GGUF_CANDIDATES = [
 
 @app.get("/api/nodes/{node_name}/recommendations")
 async def get_node_recommendations(node_name: str):
-    node = await fetch_node_status(node_name)  # Uses your existing node lookup helper
-    free_ram = node.get("free_ram_gb", 0)
-    simd_flags = node.get("simd", [])
+    nodes = await api_cluster_nodes()
+    node = next((n for n in nodes if n["name"] == node_name), None)
+    if not node:
+        raise HTTPException(status_code=404, detail=f"Node '{node_name}' not found")
+
+    hw = node.get("hardware", {})
+    free_ram = float(hw.get("avail_ram_gb", 0))
+    simd_flags = [f.upper() for f in hw.get("simd_flags", [])]
     has_avx2 = "AVX2" in simd_flags
 
     # Reserve ~2.5 GB overhead for OS + KV cache
@@ -65,10 +70,9 @@ async def get_node_recommendations(node_name: str):
                 "quant": "Q4_K_M" if has_avx2 else "Q4_0 (Legacy CPU)",
                 "ram_utilization_pct": round((item["ram_gb"] / max(1.0, free_ram)) * 100, 1),
                 "est_tok_per_sec": est_tps,
-                "recommended_threads": node.get("physical_cores", 8)
+                "recommended_threads": hw.get("physical_cores", 8)
             })
 
-    # Sort largest capable models first (best quality that fits in RAM), cap at 10
     recommended.sort(key=lambda x: x["ram_gb"], reverse=True)
     return {
         "node": node_name,
@@ -76,7 +80,6 @@ async def get_node_recommendations(node_name: str):
         "avx2": has_avx2,
         "recommendations": recommended[:10]
     }
-
 
 
 
