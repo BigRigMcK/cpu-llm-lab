@@ -20,8 +20,7 @@
     th, td { border: 1px solid #334155; padding: 8px 10px; text-align: left; font-size: 13px; }
     th { background: #0f172a; color: #38bdf8; }
     input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
-    input, select { cursor: text; }
-    select { cursor: pointer; }
+    input { cursor: text; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: white; font-weight: 600; }
     button.danger { background: #991b1b; border-color: #ef4444; color: white; }
     .row-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
@@ -99,11 +98,20 @@
         <div>
           <h2 style="margin:0;">Top 10 Recommended GGUF Models</h2>
           <p id="rec-node-summary" style="color:#94a3b8; margin:4px 0 0 0;">
-            Select a node to score models against available RAM and AVX2 flags.
+            Select a node and model type to score live Hugging Face GGUFs against available RAM and AVX2 flags.
           </p>
         </div>
-        <div style="display:flex; gap:10px; align-items:center;">
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <label for="rec-node-select" style="font-size:13px; color:#94a3b8;">Node:</label>
           <select id="rec-node-select" onchange="loadNodeRecommendations()"></select>
+
+          <label for="rec-modality-select" style="font-size:13px; color:#94a3b8;">Model Type:</label>
+          <select id="rec-modality-select" onchange="loadNodeRecommendations()">
+            <option value="chat" selected>Chat / Text LLM</option>
+            <option value="image">Image (Vision &amp; Generation)</option>
+            <option value="video">Video (Video-QA &amp; Generation)</option>
+          </select>
+
           <button class="primary" onclick="loadNodeRecommendations()">Refresh Fit</button>
         </div>
       </div>
@@ -118,11 +126,14 @@
             <th>Tier</th>
             <th>Est. RAM (Fit %)</th>
             <th>Est. Speed</th>
+            <th style="cursor:pointer; user-select:none;" onclick="toggleCompatSort()" title="Click to sort by Hardware Compatibility Score">
+              Hardware Compatibility <span id="compat-sort-icon">⇅</span>
+            </th>
             <th>Test Actions</th>
           </tr>
         </thead>
         <tbody id="rec-table-body">
-          <tr><td colspan="6">Select a node to view recommendations...</td></tr>
+          <tr><td colspan="7">Select a node to view recommendations...</td></tr>
         </tbody>
       </table>
     </div>
@@ -130,6 +141,8 @@
 
   <script>
     let cachedNodes = [];
+    let currentRecData = null;
+    let compatSortDir = 'none';
 
     function showTab(id, btn) {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -263,65 +276,111 @@
       document.getElementById('hf-inspect').innerHTML = `<table><thead><tr><th>File</th><th>Size</th><th>Cluster Fit</th><th>Download</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
 
-    async function downloadToNode(nodeName, repoId, filename) {
+    async function downloadToNode(nodeName, repoId, filename, mmprojFile = null) {
       const r = await fetch('/api/cluster/download', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ node_name: nodeName, repo_id: repoId, filename })
+        body: JSON.stringify({
+          node_name: nodeName,
+          repo_id: repoId,
+          filename: filename,
+          mmproj_file: mmprojFile || null
+        })
       });
       if (!r.ok) {
         alert('Download request failed: ' + await r.text());
         return false;
       }
-      alert(`Downloading ${filename} to ${nodeName} ./models/ in background.`);
+      const extra = mmprojFile ? ` (+ ${mmprojFile})` : '';
+      alert(`Downloading ${filename}${extra} to ${nodeName} ./models/ in background.`);
       return true;
     }
 
-    async function loadNodeRecommendations() {
-      const select = document.getElementById('rec-node-select');
-      const nodeName = select.value || (cachedNodes[0] && cachedNodes[0].name) || 'ai-bob';
+    function toggleCompatSort() {
+      compatSortDir = compatSortDir === 'desc' ? 'asc' : 'desc';
+      document.getElementById('compat-sort-icon').textContent = compatSortDir === 'desc' ? '▼' : '▲';
+      renderRecommendationsTable();
+    }
+
+    function renderRecommendationsTable() {
       const tbody = document.getElementById('rec-table-body');
-      tbody.innerHTML = `<tr><td colspan="6">Analyzing ${nodeName} hardware &amp; RAM headroom...</td></tr>`;
+      if (!currentRecData || !currentRecData.recommendations || !currentRecData.recommendations.length) return;
 
-      try {
-        const r = await fetch(`/api/nodes/${encodeURIComponent(nodeName)}/recommendations`);
-        if (!r.ok) {
-          tbody.innerHTML = `<tr><td colspan="6" style="color:#fca5a5">Backend error (${r.status}): ${await r.text()}</td></tr>`;
-          return;
-        }
-        const data = await r.json();
+      const nodeName = currentRecData.node;
+      const rows = [...currentRecData.recommendations];
 
-        document.getElementById('rec-node-summary').textContent =
-          `${data.node}: ${data.free_ram_gb} GB free RAM | AVX2: ${data.avx2 ? 'Yes (Q4_K_M optimal)' : 'No (Q4_0 optimal)'}`;
+      if (compatSortDir !== 'none') {
+        rows.sort((a, b) => {
+          const diff = (Number(a.compat_score) || 0) - (Number(b.compat_score) || 0);
+          return compatSortDir === 'desc' ? -diff : diff;
+        });
+      }
 
-        if (!data.recommendations || !data.recommendations.length) {
-          tbody.innerHTML = `<tr><td colspan="6">No recommended models fit within ${data.free_ram_gb} GB free RAM on ${data.node}.</td></tr>`;
-          return;
-        }
+      tbody.innerHTML = rows.map((m, idx) => {
+        const score = m.compat_score ?? 0;
+        const badgeClass = score >= 75 ? 'ok' : (score >= 50 ? '' : 'err');
+        const badgeStyle = (score >= 50 && score < 75)
+          ? 'background:#78350f; color:#fde68a;'
+          : '';
+        const mmprojArg = m.mmproj_file ? `'${m.mmproj_file}'` : 'null';
 
-        tbody.innerHTML = data.recommendations.map((m, idx) => `
+        return `
           <tr>
             <td><strong>#${idx + 1}</strong></td>
             <td>
               <div><strong>${m.repo}</strong></div>
               <div style="font-size:12px; color:#94a3b8;">${m.file} (${m.params})</div>
+              ${m.mmproj_file ? `<div style="font-size:11px; color:#38bdf8;">Projector: ${m.mmproj_file}</div>` : ''}
             </td>
             <td>${m.tier}</td>
             <td>${m.ram_gb} GB (${m.ram_utilization_pct}%)</td>
             <td>~${m.est_tok_per_sec} tok/s</td>
+            <td>
+              <span class="badge ${badgeClass}" style="${badgeStyle}">${score}/100 — ${m.compat_tier || 'Fit'}</span>
+              <div style="font-size:11px; color:#94a3b8; margin-top:4px;">${m.compat_reason || ''}</div>
+            </td>
             <td style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button onclick="downloadToNode('${nodeName}', '${m.repo}', '${m.file}')">Download</button>
-              <button class="primary" onclick="downloadAndLaunch('${nodeName}', '${m.repo}', '${m.file}', ${m.recommended_threads || 'null'})">Download &amp; Launch</button>
+              <button onclick="downloadToNode('${nodeName}', '${m.repo}', '${m.file}', ${mmprojArg})">Download</button>
+              <button class="primary" onclick="downloadAndLaunch('${nodeName}', '${m.repo}', '${m.file}', ${m.recommended_threads || 'null'}, ${mmprojArg})">Download &amp; Launch</button>
             </td>
           </tr>
-        `).join('');
+        `;
+      }).join('');
+    }
+
+    async function loadNodeRecommendations() {
+      const nodeSelect = document.getElementById('rec-node-select');
+      const modSelect = document.getElementById('rec-modality-select');
+      const nodeName = nodeSelect.value || (cachedNodes[0] && cachedNodes[0].name) || 'ai-bob';
+      const modality = modSelect ? modSelect.value : 'chat';
+      const tbody = document.getElementById('rec-table-body');
+
+      tbody.innerHTML = `<tr><td colspan="7">Querying Hugging Face &amp; scoring ${modality.toUpperCase()} models for ${nodeName}...</td></tr>`;
+
+      try {
+        const r = await fetch(`/api/nodes/${encodeURIComponent(nodeName)}/recommendations?modality=${encodeURIComponent(modality)}`);
+        if (!r.ok) {
+          tbody.innerHTML = `<tr><td colspan="7" style="color:#fca5a5">Backend error (${r.status}): ${await r.text()}</td></tr>`;
+          return;
+        }
+        currentRecData = await r.json();
+
+        document.getElementById('rec-node-summary').textContent =
+          `${currentRecData.node} [${currentRecData.modality.toUpperCase()}]: ${currentRecData.free_ram_gb} GB free RAM | AVX2: ${currentRecData.avx2 ? 'Yes (Q4_K_M optimal)' : 'No (Q4_0 optimal)'}`;
+
+        if (!currentRecData.recommendations || !currentRecData.recommendations.length) {
+          tbody.innerHTML = `<tr><td colspan="7">No recommended ${currentRecData.modality} models fit within ${currentRecData.free_ram_gb} GB free RAM on ${currentRecData.node}.</td></tr>`;
+          return;
+        }
+
+        renderRecommendationsTable();
       } catch (err) {
-        tbody.innerHTML = `<tr><td colspan="6" style="color:#fca5a5">Request failed: ${err}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" style="color:#fca5a5">Request failed: ${err}</td></tr>`;
       }
     }
 
-    async function downloadAndLaunch(nodeName, repoId, filename, threads) {
-      const ok = await downloadToNode(nodeName, repoId, filename);
+    async function downloadAndLaunch(nodeName, repoId, filename, threads, mmprojFile = null) {
+      const ok = await downloadToNode(nodeName, repoId, filename, mmprojFile);
       if (!ok) return;
 
       const alias = filename.replace('.gguf', '');
@@ -334,7 +393,8 @@
           alias: alias,
           port: null,
           threads: threads,
-          ctx_size: 4096
+          ctx_size: 4096,
+          mmproj_file: mmprojFile || null
         })
       });
       if (!r.ok) {
