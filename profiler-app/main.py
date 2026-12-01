@@ -28,6 +28,58 @@ MODELS_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="CPU LLM Cluster Lab")
+
+CURATED_GGUF_CANDIDATES = [
+    {"repo": "unsloth/Qwen3.5-35B-A3B-GGUF", "file": "Qwen3.5-35B-A3B-Q4_K_M.gguf", "params": "35B (MoE 3B active)", "ram_gb": 22.5, "tier": "MoE Flagship"},
+    {"repo": "bartowski/Qwen2.5-32B-Instruct-GGUF", "file": "Qwen2.5-32B-Instruct-Q4_K_M.gguf", "params": "32B Dense", "ram_gb": 21.0, "tier": "Heavy Reasoning"},
+    {"repo": "bartowski/Mistral-Small-24B-Instruct-2501-GGUF", "file": "Mistral-Small-24B-Instruct-2501-Q4_K_M.gguf", "params": "24B Dense", "ram_gb": 15.8, "tier": "Balanced Dense"},
+    {"repo": "bartowski/gemma-2-27b-it-GGUF", "file": "gemma-2-27b-it-Q4_K_M.gguf", "params": "27B Dense", "ram_gb": 17.5, "tier": "General Purpose"},
+    {"repo": "bartowski/DeepSeek-R1-Distill-Qwen-32B-GGUF", "file": "DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf", "params": "32B Reasoning", "ram_gb": 21.0, "tier": "Deep Reasoning"},
+    {"repo": "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF", "file": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf", "params": "14B Code", "ram_gb": 9.8, "tier": "Coding"},
+    {"repo": "bartowski/Phi-4-GGUF", "file": "phi-4-Q4_K_M.gguf", "params": "14B Dense", "ram_gb": 9.6, "tier": "Logic & Math"},
+    {"repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", "file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf", "params": "8B Dense", "ram_gb": 5.5, "tier": "Fast Interactive"},
+    {"repo": "bartowski/Qwen2.5-7B-Instruct-GGUF", "file": "Qwen2.5-7B-Instruct-Q4_K_M.gguf", "params": "7B Dense", "ram_gb": 5.1, "tier": "Fast Interactive"},
+    {"repo": "bartowski/gemma-2-9b-it-GGUF", "file": "gemma-2-9b-it-Q4_K_M.gguf", "params": "9B Dense", "ram_gb": 6.2, "tier": "Fast General"},
+    {"repo": "bartowski/Llama-3.2-3B-Instruct-GGUF", "file": "Llama-3.2-3B-Instruct-Q8_0.gguf", "params": "3B Dense", "ram_gb": 3.6, "tier": "Ultra-Fast"},
+    {"repo": "bartowski/Qwen2.5-1.5B-Instruct-GGUF", "file": "Qwen2.5-1.5B-Instruct-Q8_0.gguf", "params": "1.5B Dense", "ram_gb": 1.9, "tier": "Smoke Test"}
+]
+
+@app.get("/api/nodes/{node_name}/recommendations")
+async def get_node_recommendations(node_name: str):
+    node = await fetch_node_status(node_name)  # Uses your existing node lookup helper
+    free_ram = node.get("free_ram_gb", 0)
+    simd_flags = node.get("simd", [])
+    has_avx2 = "AVX2" in simd_flags
+
+    # Reserve ~2.5 GB overhead for OS + KV cache
+    usable_ram = max(0.0, free_ram - 2.5)
+    recommended = []
+
+    for item in CURATED_GGUF_CANDIDATES:
+        if item["ram_gb"] <= usable_ram:
+            file_name = item["file"] if has_avx2 else item["file"].replace("Q4_K_M", "Q4_0")
+            est_tps = round((18.0 if "MoE" in item["params"] else 65.0 / max(1.5, item["ram_gb"])), 1)
+            recommended.append({
+                **item,
+                "file": file_name,
+                "quant": "Q4_K_M" if has_avx2 else "Q4_0 (Legacy CPU)",
+                "ram_utilization_pct": round((item["ram_gb"] / max(1.0, free_ram)) * 100, 1),
+                "est_tok_per_sec": est_tps,
+                "recommended_threads": node.get("physical_cores", 8)
+            })
+
+    # Sort largest capable models first (best quality that fits in RAM), cap at 10
+    recommended.sort(key=lambda x: x["ram_gb"], reverse=True)
+    return {
+        "node": node_name,
+        "free_ram_gb": free_ram,
+        "avx2": has_avx2,
+        "recommendations": recommended[:10]
+    }
+
+
+
+
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 try:
