@@ -31,6 +31,7 @@
     <button class="tab-btn active" onclick="showTab('cluster', this)">1. Cluster Nodes & Modular Servers</button>
     <button class="tab-btn" onclick="showTab('hf', this)">2. Hugging Face GGUF Researcher</button>
     <button class="tab-btn" onclick="showTab('exp', this)">3. Zero-Timeout Telemetry & Experiments</button>
+    <button class="tab-btn" onclick="switchTab('tab-recommendations', this)">4. Top 10 Recommended by Node </button>
   </div>
 
   <!-- TAB 1: CLUSTER NODES & DYNAMIC SPAWNER -->
@@ -88,6 +89,102 @@
       <tbody id="exp-body"></tbody>
     </table>
   </div>
+  <!-- TAB 4: Top 10 Models -->
+  <div id="tab-recommendations" class="tab-content" style="display:none;">
+  <div class="card">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+      <div>
+        <h2 style="margin:0;">Top 10 Recommended GGUF Models</h2>
+        <p id="rec-node-summary" style="color:#94a3b8; margin:4px 0 0 0;">
+          Select a node to score models against available RAM and AVX2 flags.
+        </p>
+      </div>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <select id="rec-node-select" onchange="loadNodeRecommendations()"></select>
+        <button class="btn-primary" onclick="loadNodeRecommendations()">Refresh Fit</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:16px;">
+    <table style="width:100%; border-collapse:collapse;">
+      <thead>
+        <tr>
+          <th>Rank</th>
+          <th>Model & Quantization</th>
+          <th>Tier</th>
+          <th>Est. RAM (Fit %)</th>
+          <th>Est. Speed</th>
+          <th>Test Actions</th>
+        </tr>
+      </thead>
+      <tbody id="rec-table-body">
+        <tr><td colspan="6">Select a node to view recommendations...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+async function loadNodeRecommendations() {
+  const select = document.getElementById("rec-node-select");
+  const nodeName = select.value || "ai-bob";
+  const tbody = document.getElementById("rec-table-body");
+  tbody.innerHTML = `<tr><td colspan="6">Analyzing ${nodeName} hardware & RAM headroom...</td></tr>`;
+
+  const res = await fetch(`/api/nodes/${encodeURIComponent(nodeName)}/recommendations`);
+  const data = await res.json();
+
+  document.getElementById("rec-node-summary").textContent =
+    `${data.node}: ${data.free_ram_gb} GB free RAM | AVX2: ${data.avx2 ? "Yes (Q4_K_M optimal)" : "No (Q4_0 optimal)"}`;
+
+  tbody.innerHTML = data.recommendations.map((m, idx) => `
+    <tr>
+      <td><strong>#${idx + 1}</strong></td>
+      <td>
+        <div><strong>${m.repo}</strong></div>
+        <div style="font-size:0.85em; color:#94a3b8;">${m.file} (${m.params})</div>
+      </td>
+      <td>${m.tier}</td>
+      <td>${m.ram_gb} GB (${m.ram_utilization_pct}%)</td>
+      <td>~${m.est_tok_per_sec} tok/s</td>
+      <td style="display:flex; gap:8px;">
+        <button onclick="downloadToNode('${nodeName}', '${m.repo}', '${m.file}')">
+          Download
+        </button>
+        <button class="btn-primary" onclick="downloadAndLaunch('${nodeName}', '${m.repo}', '${m.file}', ${m.recommended_threads})">
+          Download & Launch
+        </button>
+      </td>
+    </tr>
+  `).join("");
+}
+
+async function downloadToNode(node, repo, filename) {
+  alert(`Starting Hugging Face download of ${filename} directly onto ${node}...`);
+  const res = await fetch("/api/models/download", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ node, repo_id: repo, filename })
+  });
+  const out = await res.json();
+  alert(out.message || `Download complete on ${node}`);
+  if (typeof refreshCluster === "function") refreshCluster();
+}
+
+async function downloadAndLaunch(node, repo, filename, threads) {
+  await downloadToNode(node, repo, filename);
+  const alias = filename.replace(".gguf", "");
+  const res = await fetch("/api/servers/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ node, model_file: filename, alias, threads, ctx_size: 4096 })
+  });
+  const out = await res.json();
+  alert(out.message || `Server started on ${node}`);
+  if (typeof refreshCluster === "function") refreshCluster();
+}
+</script>
 
 <script>
 let cachedNodes = [];
