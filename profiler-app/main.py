@@ -352,6 +352,12 @@ async def api_cluster_nodes():
     enriched = []
     async with httpx.AsyncClient(timeout=5.0) as client:
         for n in nodes:
+            if n["name"] == NODE_NAME:
+                n["online"] = True
+                n["hardware"] = inspect_local_hardware()
+                n["containers"] = api_local_containers()
+                enriched.append(n)
+                continue
             try:
                 hw_resp = await client.get(f"{n['agent_url']}/api/local/hardware")
                 ct_resp = await client.get(f"{n['agent_url']}/api/local/containers")
