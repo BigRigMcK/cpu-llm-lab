@@ -56,6 +56,12 @@ services:
       - "${PROFILER_PORT}:8090"
     environment:
       - ROLE=central
+      - NODE_NAME=${NODE_NAME:-ai-bob}
+      - NODE_HOST_IP=${NODE_HOST_IP:-10.132.4.161}
+      - PROFILER_PORT=${PROFILER_PORT:-8090}
+      - HOST_MODELS_PATH=${HOST_MODELS_PATH}
+      - SD_IMAGE=${SD_IMAGE:-cpu-llm-lab-sd-server:latest}
+      - LLAMA_IMAGE=${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
       - MODELS_DIR=/models
       - DATA_DIR=/data
     volumes:
@@ -76,6 +82,12 @@ services:
       - "${PROFILER_PORT}:8090"
     environment:
       - ROLE=worker
+      - NODE_NAME=${NODE_NAME:-ai-phill}
+      - NODE_HOST_IP=${NODE_HOST_IP:-10.132.1.171}
+      - PROFILER_PORT=${PROFILER_PORT:-8090}
+      - HOST_MODELS_PATH=${HOST_MODELS_PATH}
+      - SD_IMAGE=${SD_IMAGE:-cpu-llm-lab-sd-server:latest}
+      - LLAMA_IMAGE=${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
       - MODELS_DIR=/models
       - DATA_DIR=/data
     volumes:
