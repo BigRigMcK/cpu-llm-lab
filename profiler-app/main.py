@@ -659,11 +659,17 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
         res = await api_local_spawn(req)
     else:
         agent_url = await get_node_agent_url(node_name)
-        async with httpx.AsyncClient(timeout=1800.0) as client:
-            r = await client.post(f"{agent_url}/api/local/spawn", json=req.model_dump())
-            if r.status_code >= 400:
-                raise HTTPException(status_code=r.status_code, detail=r.text)
-            res = r.json()
+        try:
+            async with httpx.AsyncClient(timeout=1800.0) as client:
+                r = await client.post(f"{agent_url}/api/local/spawn", json=req.model_dump())
+        except httpx.RequestError as e:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Agent on {node_name} ({agent_url}) failed: {type(e).__name__}: {e}",
+            )
+        if r.status_code >= 400:
+            raise HTTPException(status_code=r.status_code, detail=r.text)
+        res = r.json()
 
     target_file = req.model_file or req.filename or ""
     conn = get_db()
