@@ -493,7 +493,17 @@ async def api_local_spawn(req: SpawnRequest):
             cmd.extend(["--t5xxl", t5_path])
         if llm_path:
             cmd.extend(["--llm", llm_path])
-
+            
+        defaults = COMPANION_RECIPES.get(family, {}).get("defaults", {}) if family else {}
+        steps = req.steps or defaults.get("steps")
+        cfg = req.cfg_scale if req.cfg_scale is not None else defaults.get("cfg_scale")
+        if steps:
+            cmd.extend(["--steps", str(steps)])
+        if cfg is not None:
+            cmd.extend(["--cfg-scale", str(cfg)])
+        if defaults.get("sampling_method"):
+            cmd.extend(["--sampling-method", defaults["sampling_method"]])
+            
         image = SD_IMAGE
     else:
         cmd = [
