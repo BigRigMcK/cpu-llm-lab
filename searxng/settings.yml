@@ -1,7 +1,10 @@
 use_default_settings: true
 
+general:
+  contact_url: "mailto:admin@local.lan"
+
 server:
-  secret_key: "change-this-to-a-random-hex-string"
+  secret_key: "c85e869b50a0a32ea55ffc833b2b5e68"
   limiter: false
   image_proxy: true
 

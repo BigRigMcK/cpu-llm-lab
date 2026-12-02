@@ -15,6 +15,7 @@ services:
       - AIOHTTP_CLIENT_TIMEOUT=${AIOHTTP_CLIENT_TIMEOUT}
       - AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST=30
       - WEBUI_NAME=CPU LLM Cluster Lab
+
       - ENABLE_RAG_WEB_SEARCH=True
       - RAG_WEB_SEARCH_ENGINE=searxng
       - SEARXNG_QUERY_URL=http://searxng:8888/search?q=<query>
