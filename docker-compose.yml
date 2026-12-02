@@ -15,13 +15,11 @@ services:
       - AIOHTTP_CLIENT_TIMEOUT=${AIOHTTP_CLIENT_TIMEOUT}
       - AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST=30
       - WEBUI_NAME=CPU LLM Cluster Lab
-
       - ENABLE_RAG_WEB_SEARCH=True
       - RAG_WEB_SEARCH_ENGINE=searxng
       - SEARXNG_QUERY_URL=http://searxng:8888/search?q=<query>
       - RAG_WEB_SEARCH_RESULT_COUNT=5
       - RAG_WEB_SEARCH_CONCURRENT_REQUESTS=10
-
     volumes:
       - ./data/open-webui:/app/backend/data
     depends_on:
@@ -37,7 +35,7 @@ services:
     volumes:
       - ./searxng:/etc/searxng:rw
     environment:
-      - SEARXNG_BASE_URL=http://10.132.4.161:8888/
+      - SEARXNG_BASE_URL=${SEARXNG_BASE_URL}
     cap_drop:
       - ALL
     cap_add:
@@ -56,12 +54,6 @@ services:
       - "${PROFILER_PORT}:8090"
     environment:
       - ROLE=central
-      - NODE_NAME=${NODE_NAME:-ai-bob}
-      - NODE_HOST_IP=${NODE_HOST_IP:-10.132.4.161}
-      - PROFILER_PORT=${PROFILER_PORT:-8090}
-      - HOST_MODELS_PATH=${HOST_MODELS_PATH}
-      - SD_IMAGE=${SD_IMAGE:-cpu-llm-lab-sd-server:latest}
-      - LLAMA_IMAGE=${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
       - MODELS_DIR=/models
       - DATA_DIR=/data
     volumes:
@@ -82,12 +74,6 @@ services:
       - "${PROFILER_PORT}:8090"
     environment:
       - ROLE=worker
-      - NODE_NAME=${NODE_NAME:-ai-phill}
-      - NODE_HOST_IP=${NODE_HOST_IP:-10.132.1.171}
-      - PROFILER_PORT=${PROFILER_PORT:-8090}
-      - HOST_MODELS_PATH=${HOST_MODELS_PATH}
-      - SD_IMAGE=${SD_IMAGE:-cpu-llm-lab-sd-server:latest}
-      - LLAMA_IMAGE=${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
       - MODELS_DIR=/models
       - DATA_DIR=/data
     volumes:
