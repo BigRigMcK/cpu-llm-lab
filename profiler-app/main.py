@@ -132,6 +132,18 @@ def init_db():
         );
         """
     )
+    # Auto-migrate older cluster_lab.db schemas in place
+    migrations = {
+        "nodes": {"last_seen": "REAL", "role": "TEXT DEFAULT 'worker'"},
+        "model_registry": {"engine": "TEXT DEFAULT 'llama'", "modality": "TEXT DEFAULT 'chat'", "extra_args": "TEXT DEFAULT '{}'"},
+        "telemetry_runs": {"modality": "TEXT DEFAULT 'chat'", "error_detail": "TEXT"},
+    }
+    for table, cols in migrations.items():
+        existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+        for col_name, col_type in cols.items():
+            if col_name not in existing:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
+                
     # Ensure local node is registered
     local_url = f"http://{NODE_HOST_IP}:{PROFILER_PORT}"
     cur.execute(
