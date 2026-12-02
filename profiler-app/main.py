@@ -512,6 +512,7 @@ async def api_local_spawn(req: SpawnRequest):
                 cmd.extend(["--mmproj", f"/models/{mm_rel}"])
         if req.extra_flags.strip():
             cmd.extend(shlex.split(req.extra_flags))
+        image = LLAMA_IMAGE
 
     try:
         container = docker_client.containers.run(
