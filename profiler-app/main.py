@@ -33,7 +33,23 @@ COMPANIONS_DIR = MODELS_DIR / "companions"
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 DB_PATH = DATA_DIR / "cluster_lab.db"
 
-HOST_MODELS_PATH = os.getenv("HOST_MODELS_PATH", str(MODELS_DIR))
+
+def resolve_host_models_path() -> str:
+    env_path = os.getenv("HOST_MODELS_PATH", "").strip()
+    if env_path.startswith("/"):
+        return env_path
+    try:
+        client = docker.from_env()
+        me = client.containers.get(socket.gethostname())
+        for m in me.attrs.get("Mounts", []):
+            if m.get("Destination") == "/models" and m.get("Source", "").startswith("/"):
+                return m["Source"]
+    except Exception:
+        pass
+    return str(MODELS_DIR.resolve())
+
+
+HOST_MODELS_PATH = resolve_host_models_path()
 LLAMA_IMAGE = os.getenv("LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:server")
 SD_IMAGE = os.getenv("SD_IMAGE", "cpu-llm-lab-sd-server:latest")
 
@@ -47,7 +63,6 @@ MODALITY_PIPELINES = {
     "video": ["video-text-to-text", "text-to-video", "image-to-video"],
 }
 
-# Known diffusion companion recipes (auto-fetched into /models/companions)
 COMPANION_RECIPES = {
     "z-image": {
         "vae": ("Comfy-Org/z_image_turbo", "split_files/vae/ae.safetensors", "ae.safetensors"),
@@ -83,7 +98,7 @@ except Exception:
 
 
 # =============================================================================
-# DATABASE INITIALIZATION
+# DATABASE INITIALIZATION & MIGRATIONS
 # =============================================================================
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -132,7 +147,7 @@ def init_db():
         );
         """
     )
-    # Auto-migrate older cluster_lab.db schemas in place
+
     migrations = {
         "nodes": {"last_seen": "REAL", "role": "TEXT DEFAULT 'worker'"},
         "model_registry": {"engine": "TEXT DEFAULT 'llama'", "modality": "TEXT DEFAULT 'chat'", "extra_args": "TEXT DEFAULT '{}'"},
@@ -143,8 +158,7 @@ def init_db():
         for col_name, col_type in cols.items():
             if col_name not in existing:
                 cur.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
-                
-    # Ensure local node is registered
+
     local_url = f"http://{NODE_HOST_IP}:{PROFILER_PORT}"
     cur.execute(
         """
@@ -222,6 +236,7 @@ def inspect_local_hardware() -> Dict[str, Any]:
             is_companion = rel.startswith("companions/") or "mmproj" in p.name.lower()
             is_diffusion = any(k in p.name.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan"))
             local_models.append({
+                "filename": rel,
                 "file": rel,
                 "size_gb": size_gb,
                 "is_companion": is_companion,
@@ -263,7 +278,6 @@ def detect_diffusion_family(name_hint: str) -> Optional[str]:
 
 
 def ensure_diffusion_companions(family: str) -> Dict[str, str]:
-    """Downloads missing VAE / text encoder companions once into /models/companions."""
     recipe = COMPANION_RECIPES.get(family, {})
     resolved: Dict[str, str] = {}
     for slot, spec in recipe.items():
@@ -286,7 +300,7 @@ def ensure_diffusion_companions(family: str) -> Dict[str, str]:
 
 
 # =============================================================================
-# LOCAL NODE ENDPOINTS (Executed on both ai-bob and ai-phill)
+# LOCAL NODE ENDPOINTS
 # =============================================================================
 @app.get("/api/local/hardware")
 async def api_local_hardware():
@@ -348,7 +362,6 @@ async def api_local_download(req: DownloadRequest):
             if fam:
                 companions = ensure_diffusion_companions(fam)
         else:
-            # Check for mmproj companion in VLM repos
             try:
                 api = HfApi(token=HF_TOKEN)
                 files = api.list_repo_files(req.repo_id)
@@ -386,14 +399,14 @@ def find_free_host_port(start: int = 8081, end: int = 8089) -> int:
 
 
 class SpawnRequest(BaseModel):
-    model_file: str
+    model_file: Optional[str] = None
+    filename: Optional[str] = None
     alias: Optional[str] = None
-    engine: Optional[str] = None  # "llama" or "sd"
+    engine: Optional[str] = None
     port: Optional[int] = None
     threads: Optional[int] = None
     ctx_size: int = 4096
     batch_size: int = 512
-    # Diffusion overrides
     vae_file: Optional[str] = None
     clip_l_file: Optional[str] = None
     t5xxl_file: Optional[str] = None
@@ -407,7 +420,11 @@ async def api_local_spawn(req: SpawnRequest):
     if not docker_client:
         raise HTTPException(status_code=500, detail="Docker socket unavailable on node")
 
-    clean_rel = req.model_file.lstrip("/")
+    target_file = req.model_file or req.filename
+    if not target_file:
+        raise HTTPException(status_code=422, detail="model_file or filename is required")
+
+    clean_rel = target_file.lstrip("/")
     if clean_rel.startswith("models/"):
         clean_rel = clean_rel[len("models/"):]
     model_path = MODELS_DIR / clean_rel
@@ -428,14 +445,13 @@ async def api_local_spawn(req: SpawnRequest):
     prefix = "sd" if engine == "sd" else "llama"
     container_name = f"{prefix}-{safe_slug}-{port}"
 
-    # Remove existing container with same name if stopped/colliding
     try:
         old = docker_client.containers.get(container_name)
         old.remove(force=True)
     except NotFound:
         pass
 
-    host_models = str(Path(HOST_MODELS_PATH).expanduser())
+    host_models = resolve_host_models_path()
     labels = {
         "cpu_lab.managed": "true",
         "cpu_lab.engine": engine,
@@ -480,7 +496,6 @@ async def api_local_spawn(req: SpawnRequest):
             "--batch-size", str(req.batch_size),
             "--metrics",
         ]
-        # Attach mmproj automatically if present in same directory
         parent_dir = model_path.parent
         mmproj = next((p for p in parent_dir.glob("*mmproj*.gguf")), None)
         if mmproj:
@@ -559,6 +574,7 @@ async def api_cluster_nodes():
             if row["name"] == NODE_NAME:
                 hw = inspect_local_hardware()
                 containers = await api_local_containers()
+                row["online"] = True
                 row["status"] = "online"
                 row["hardware"] = hw
                 row["containers"] = containers
@@ -566,10 +582,13 @@ async def api_cluster_nodes():
                 try:
                     hw_r = await client.get(f"{row['agent_url']}/api/local/hardware")
                     ct_r = await client.get(f"{row['agent_url']}/api/local/containers")
-                    row["status"] = "online" if hw_r.status_code == 200 else "degraded"
-                    row["hardware"] = hw_r.json() if hw_r.status_code == 200 else None
+                    is_ok = hw_r.status_code == 200
+                    row["online"] = is_ok
+                    row["status"] = "online" if is_ok else "degraded"
+                    row["hardware"] = hw_r.json() if is_ok else None
                     row["containers"] = ct_r.json() if ct_r.status_code == 200 else []
                 except Exception as e:
+                    row["online"] = False
                     row["status"] = "offline"
                     row["error"] = str(e)
                     row["hardware"] = None
@@ -634,6 +653,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
                 raise HTTPException(status_code=r.status_code, detail=r.text)
             res = r.json()
 
+    target_file = req.model_file or req.filename or ""
     conn = get_db()
     conn.execute(
         """
@@ -655,7 +675,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
             res["port"],
             res["engine"],
             "image" if res["engine"] == "sd" else "chat",
-            req.model_file,
+            target_file,
             time.time(),
         ),
     )
@@ -768,18 +788,15 @@ async def api_node_recommendations(
             if not ggufs:
                 continue
 
-            # Pick optimal Q4_K_M / Q4_0 / Q8_0 file
             chosen = next((f for f in ggufs if "Q4_K_M" in f.rfilename), None) or ggufs[0]
             size_bytes = getattr(chosen, "size", None) or (4 * 1024 ** 3)
             size_gb = round(size_bytes / (1024 ** 3), 2)
-            # Diffusion models also load VAE + text encoder (~4-6 GB overhead)
             overhead_gb = 5.5 if modality_key == "image" else 1.5
             est_ram_gb = round(size_gb + overhead_gb, 2)
 
             if est_ram_gb > avail_ram * 0.92:
                 continue
 
-            # Compatibility score (0-100)
             ram_ratio = est_ram_gb / max(1.0, avail_ram)
             ram_score = max(5, int(45 * (1.0 - ram_ratio)))
             simd_score = 35 if ("AVX2" in simd or "AVX512F" in simd) else 20
@@ -823,11 +840,10 @@ async def api_node_recommendations(
 # ZERO-TIMEOUT OPENAI COMPATIBLE ROUTER (/v1/models, /v1/chat/completions, /v1/images/*)
 # =============================================================================
 async def discover_active_backends() -> List[Dict[str, Any]]:
-    """Finds all live llama-server and sd-server containers across all online nodes."""
     nodes = await api_cluster_nodes()
     backends = []
     for n in nodes:
-        if n.get("status") != "online":
+        if not n.get("online"):
             continue
         for c in n.get("containers", []):
             if c.get("status") == "running" and c.get("host_port"):
@@ -945,7 +961,6 @@ async def openai_images_generations(request: Request):
     target = next((b for b in sd_backends if b["alias"] == requested_model), sd_backends[0])
     upstream_url = f"{target['base_url']}/v1/images/generations"
 
-    # Apply safe CPU defaults if Open-WebUI omits steps/size
     body.setdefault("size", "512x512")
     body.setdefault("response_format", "b64_json")
 
