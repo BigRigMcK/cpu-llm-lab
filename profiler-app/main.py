@@ -3,6 +3,7 @@ import re
 import time
 import json
 import uuid
+import shlex
 import socket
 import asyncio
 import sqlite3
@@ -396,7 +397,15 @@ def find_free_host_port(start: int = 8081, end: int = 8089) -> int:
             if s.connect_ex(("127.0.0.1", port)) != 0:
                 return port
     raise HTTPException(status_code=409, detail="No free ports in range 8081-8089")
-
+    
+def resolve_model_rel(rel: str) -> str:
+    clean = rel.lstrip("/")
+    if clean.startswith("models/"):
+        clean = clean[len("models/"):]
+    p = (MODELS_DIR / clean).resolve()
+    if MODELS_DIR.resolve() not in p.parents:
+        raise HTTPException(status_code=400, detail="Invalid model path")
+    return clean
 
 class SpawnRequest(BaseModel):
     model_file: Optional[str] = None
@@ -413,6 +422,8 @@ class SpawnRequest(BaseModel):
     llm_file: Optional[str] = None
     steps: Optional[int] = None
     cfg_scale: Optional[float] = None
+    extra_flags: str = ""
+    mmproj_file: Optional[str] = None
 
 
 @app.post("/api/local/spawn")
@@ -424,9 +435,8 @@ async def api_local_spawn(req: SpawnRequest):
     if not target_file:
         raise HTTPException(status_code=422, detail="model_file or filename is required")
 
-    clean_rel = target_file.lstrip("/")
-    if clean_rel.startswith("models/"):
-        clean_rel = clean_rel[len("models/"):]
+    clean_rel = resolve_model_rel(target_file)
+    
     model_path = MODELS_DIR / clean_rel
     if not model_path.exists():
         raise HTTPException(status_code=404, detail=f"Model not found: {clean_rel}")
@@ -496,11 +506,12 @@ async def api_local_spawn(req: SpawnRequest):
             "--batch-size", str(req.batch_size),
             "--metrics",
         ]
-        parent_dir = model_path.parent
-        mmproj = next((p for p in parent_dir.glob("*mmproj*.gguf")), None)
-        if mmproj:
-            cmd.extend(["--mmproj", f"/models/{mmproj.relative_to(MODELS_DIR)}"])
-        image = LLAMA_IMAGE
+        if req.mmproj_file:
+            mm_rel = resolve_model_rel(req.mmproj_file)
+            if (MODELS_DIR / mm_rel).exists():
+                cmd.extend(["--mmproj", f"/models/{mm_rel}"])
+        if req.extra_flags.strip():
+            cmd.extend(shlex.split(req.extra_flags))
 
     try:
         container = docker_client.containers.run(
@@ -707,6 +718,50 @@ async def api_node_container_action(node_name: str, container_name: str, action:
 # =============================================================================
 # HUGGING FACE GGUF SCANNER & HARDWARE COMPATIBILITY SCORER
 # =============================================================================
+SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
+
+@app.get("/api/hf/inspect")
+async def api_hf_inspect(repo_id: str):
+    info = await asyncio.to_thread(
+        lambda: HfApi(token=HF_TOKEN).model_info(repo_id, files_metadata=True)
+    )
+    nodes = await api_cluster_nodes()
+    groups: Dict[str, Dict[str, Any]] = {}
+    mmproj: List[str] = []
+    for s in info.siblings or []:
+        name = s.rfilename
+        low = name.lower()
+        if not low.endswith(".gguf"):
+            continue
+        if "mmproj" in low:
+            mmproj.append(name)
+            continue
+        m = SHARD_RE.match(name)
+        key = m.group("base") if m else name
+        g = groups.setdefault(key, {"name": key, "files": [], "size_gb": 0.0})
+        g["files"].append(name)
+        g["size_gb"] += (s.size or 0) / (1024 ** 3)
+
+    out = []
+    for g in groups.values():
+        g["files"].sort()
+        size = round(g["size_gb"], 2)
+        need = round(size + 1.5, 2)
+        fit = {}
+        for n in nodes:
+            avail = (n.get("hardware") or {}).get("avail_ram_gb", 0)
+            if not n.get("online"):
+                fit[n["name"]] = "OFFLINE"
+            elif avail >= need + 2.0:
+                fit[n["name"]] = f"OPTIMAL ({avail}GB free)"
+            elif avail >= need:
+                fit[n["name"]] = f"TIGHT ({avail}GB free)"
+            else:
+                fit[n["name"]] = f"OOM RISK (needs {need}GB, has {avail}GB)"
+        out.append({"name": g["name"], "files": g["files"], "size_gb": size,
+                    "est_ram_gb": need, "node_fit": fit})
+    out.sort(key=lambda x: x["size_gb"])
+    return {"repo_id": repo_id, "mmproj": mmproj, "groups": out}
 @app.get("/api/hf/search")
 async def api_hf_search(q: str = "", modality: str = "chat", limit: int = 25):
     api = HfApi(token=HF_TOKEN)
