@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>CPU LLM Cluster Lab</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
@@ -12,412 +13,486 @@
     .panel { display: none; }
     .panel.active { display: block; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-bottom: 24px; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+    .grid .card { margin-bottom: 0; }
     .badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: bold; }
     .ok { background: #065f46; color: #6ee7b7; }
     .err { background: #7f1d1d; color: #fca5a5; }
+    .warn { background: #78350f; color: #fde68a; }
     table { width: 100%; border-collapse: collapse; margin-top: 12px; background: #1e293b; }
-    th, td { border: 1px solid #334155; padding: 8px 10px; text-align: left; font-size: 13px; }
+    th, td { border: 1px solid #334155; padding: 8px 10px; text-align: left; font-size: 13px; vertical-align: top; }
     th { background: #0f172a; color: #38bdf8; }
     input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
     input { cursor: text; }
+    button:disabled { opacity: .5; cursor: wait; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: white; font-weight: 600; }
     button.danger { background: #991b1b; border-color: #ef4444; color: white; }
     .row-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .muted { color: #94a3b8; font-size: 12px; }
+    pre { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 10px; max-height: 320px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+    #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 420px; }
+    .toast { background: #1e293b; border: 1px solid #38bdf8; border-radius: 6px; padding: 10px 14px; font-size: 13px; }
+    .toast.error { border-color: #ef4444; }
   </style>
 </head>
 <body>
-  <h1>CPU LLM Cluster Lab — Modular Orchestrator</h1>
+  <h1>CPU LLM Cluster Lab</h1>
   <div class="tabs">
-    <button class="tab-btn active" onclick="showTab('cluster', this)">1. Cluster Nodes &amp; Modular Servers</button>
-    <button class="tab-btn" onclick="showTab('hf', this)">2. Hugging Face GGUF Researcher</button>
-    <button class="tab-btn" onclick="showTab('exp', this)">3. Zero-Timeout Telemetry &amp; Experiments</button>
-    <button class="tab-btn" onclick="showTab('recommendations', this)">4. Top 10 Recommended by Node</button>
+    <button class="tab-btn active" data-tab="cluster">1. Cluster &amp; Servers</button>
+    <button class="tab-btn" data-tab="hf">2. Hugging Face GGUF Researcher</button>
+    <button class="tab-btn" data-tab="rec">3. Recommended by Node</button>
+    <button class="tab-btn" data-tab="tele">4. Telemetry</button>
   </div>
 
-  <!-- TAB 1: CLUSTER NODES & DYNAMIC SPAWNER -->
+  <!-- TAB 1 -->
   <div id="tab-cluster" class="panel active">
-    <h2>Connected Linux Nodes</h2>
+    <h2>Nodes</h2>
     <div id="nodes-grid" class="grid"></div>
 
     <div class="card">
-      <h3>Launch Modular llama-server Instance on Any Node</h3>
+      <h3>Register Node</h3>
+      <div class="muted">Workers are no longer seeded automatically. Add each worker agent here once.</div>
       <div class="row-form">
-        <select id="launch-node" onchange="updateModelDropdown()"></select>
-        <select id="launch-file"></select>
-        <input id="launch-alias" placeholder="Model Alias in Open-WebUI" size="26" />
-        <input id="launch-port" type="number" placeholder="Port (auto)" style="width:110px" />
-        <input id="launch-threads" type="number" placeholder="Threads (auto)" style="width:120px" />
-        <input id="launch-ctx" type="number" value="4096" style="width:100px" title="Context Size" />
-        <button class="primary" onclick="launchServer()">Start Server &amp; Register</button>
+        <input id="reg-name" placeholder="name (e.g. ai-phill)" size="18" />
+        <input id="reg-ip" placeholder="host IP" size="16" />
+        <input id="reg-port" type="number" value="8090" style="width:90px" />
+        <select id="reg-role"><option value="worker">worker</option><option value="central">central</option></select>
+        <button class="primary" data-act="register-node">Register</button>
       </div>
     </div>
 
-    <h2 style="margin-top:24px">Active Model Endpoints (Exposed to Open-WebUI)</h2>
+    <div class="card">
+      <h3>Launch Server (llama.cpp or stable-diffusion.cpp, auto-detected)</h3>
+      <div class="row-form">
+        <select id="launch-node"></select>
+        <select id="launch-file"></select>
+        <select id="launch-mmproj" title="Vision projector (optional)"></select>
+        <input id="launch-alias" placeholder="Model alias" size="26" />
+      </div>
+      <div class="row-form">
+        <input id="launch-port" type="number" placeholder="Port (auto)" style="width:110px" />
+        <input id="launch-threads" type="number" placeholder="Threads (auto)" style="width:120px" />
+        <input id="launch-ctx" type="number" value="4096" style="width:100px" title="Context size" />
+        <input id="launch-flags" placeholder="Extra flags, e.g. -fa --numa distribute" size="44" />
+        <button class="primary" id="launch-btn" data-act="launch">Start Server</button>
+      </div>
+    </div>
+
+    <h2>Running Servers (exposed to Open WebUI)</h2>
     <table>
-      <thead>
-        <tr>
-          <th>Node</th><th>Open-WebUI Model Alias</th><th>Endpoint URL</th><th>Health</th><th>Runtime Flags</th><th>Action</th>
-        </tr>
-      </thead>
-      <tbody id="endpoints-body"></tbody>
+      <thead><tr><th>Node</th><th>Alias</th><th>Engine</th><th>Endpoint</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody id="servers-body"></tbody>
     </table>
+    <div id="logs-wrap" style="display:none">
+      <h3 id="logs-title" style="margin-top:16px"></h3>
+      <pre id="logs-pre"></pre>
+    </div>
   </div>
 
-  <!-- TAB 2: HUGGING FACE RESEARCHER -->
+  <!-- TAB 2 -->
   <div id="tab-hf" class="panel">
     <div class="card">
       <h3>Search Hugging Face GGUF Repositories</h3>
       <div class="row-form">
-        <input id="hf-query" value="Qwen2.5-7B-Instruct-GGUF" size="35" />
-        <button class="primary" onclick="searchHF()">Search GGUF Repos</button>
+        <input id="hf-query" value="Qwen2.5-7B-Instruct" size="35" />
+        <select id="hf-modality">
+          <option value="chat">Chat / Text</option>
+          <option value="image">Image generation</option>
+          <option value="video">Video</option>
+        </select>
+        <button class="primary" data-act="hf-search">Search</button>
       </div>
       <div id="hf-results" style="margin-top:14px"></div>
       <div id="hf-inspect" style="margin-top:14px"></div>
     </div>
   </div>
 
-  <!-- TAB 3: TELEMETRY -->
-  <div id="tab-exp" class="panel">
-    <h2>Inference Speed &amp; Prefill Telemetry (30+ Min Safe)</h2>
-    <button class="primary" onclick="loadExperiments()">Refresh Logs</button>
+  <!-- TAB 3 -->
+  <div id="tab-rec" class="panel">
+    <div class="card">
+      <h2 style="margin:0">Recommended GGUF Models</h2>
+      <p id="rec-summary" class="muted">Pick a node and type to score live Hugging Face GGUFs against its RAM and SIMD flags.</p>
+      <div class="row-form">
+        <label class="muted" for="rec-node">Node</label><select id="rec-node"></select>
+        <label class="muted" for="rec-modality">Type</label>
+        <select id="rec-modality">
+          <option value="chat">Chat / Text</option>
+          <option value="image">Image generation</option>
+          <option value="video">Video</option>
+        </select>
+        <label class="muted" for="rec-sort">Sort</label>
+        <select id="rec-sort">
+          <option value="compat">Compatibility</option>
+          <option value="ram">Smallest RAM</option>
+          <option value="speed">Smallest file</option>
+        </select>
+        <button class="primary" data-act="rec-load">Refresh Fit</button>
+      </div>
+    </div>
     <table>
-      <thead>
-        <tr>
-          <th>Time</th><th>Node</th><th>Model</th><th>Prompt Tok</th><th>Gen Tok</th><th>TTFT (s)</th><th>Total (s)</th><th>Gen t/s</th><th>Status</th>
-        </tr>
-      </thead>
-      <tbody id="exp-body"></tbody>
+      <thead><tr><th>#</th><th>Model</th><th>Pipeline</th><th>Size / Est. RAM</th><th>Est. speed</th><th>Compat</th><th>Actions</th></tr></thead>
+      <tbody id="rec-body"><tr><td colspan="7">Nothing loaded yet.</td></tr></tbody>
     </table>
   </div>
 
-  <!-- TAB 4: TOP 10 RECOMMENDED MODELS -->
-  <div id="tab-recommendations" class="panel">
-    <div class="card">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
-        <div>
-          <h2 style="margin:0;">Top 10 Recommended GGUF Models</h2>
-          <p id="rec-node-summary" style="color:#94a3b8; margin:4px 0 0 0;">
-            Select a node and model type to score live Hugging Face GGUFs against available RAM and AVX2 flags.
-          </p>
-        </div>
-        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-          <label for="rec-node-select" style="font-size:13px; color:#94a3b8;">Node:</label>
-          <select id="rec-node-select" onchange="loadNodeRecommendations()"></select>
-
-          <label for="rec-modality-select" style="font-size:13px; color:#94a3b8;">Model Type:</label>
-          <select id="rec-modality-select" onchange="loadNodeRecommendations()">
-            <option value="chat" selected>Chat / Text LLM</option>
-            <option value="image">Image (Vision &amp; Generation)</option>
-            <option value="video">Video (Video-QA &amp; Generation)</option>
-          </select>
-
-          <button class="primary" onclick="loadNodeRecommendations()">Refresh Fit</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="card" style="margin-top:16px;">
-      <table>
-        <thead>
-          <tr>
-            <th>Rank</th>
-            <th>Model &amp; Quantization</th>
-            <th>Tier</th>
-            <th>Est. RAM (Fit %)</th>
-            <th>Est. Speed</th>
-            <th style="cursor:pointer; user-select:none;" onclick="toggleCompatSort()" title="Click to sort by Hardware Compatibility Score">
-              Hardware Compatibility <span id="compat-sort-icon">⇅</span>
-            </th>
-            <th>Test Actions</th>
-          </tr>
-        </thead>
-        <tbody id="rec-table-body">
-          <tr><td colspan="7">Select a node to view recommendations...</td></tr>
-        </tbody>
-      </table>
-    </div>
+  <!-- TAB 4 -->
+  <div id="tab-tele" class="panel">
+    <h2>Telemetry</h2>
+    <button class="primary" data-act="tele-load">Refresh</button>
+    <table>
+      <thead><tr><th>Time</th><th>Node</th><th>Model</th><th>Type</th><th>Prompt tok</th><th>Gen tok</th><th>TTFT (s)</th><th>Total (s)</th><th>Gen t/s</th><th>Status</th></tr></thead>
+      <tbody id="tele-body"></tbody>
+    </table>
   </div>
 
-  <script>
-    let cachedNodes = [];
-    let currentRecData = null;
-    let compatSortDir = 'none';
+  <div id="toasts"></div>
 
-    function showTab(id, btn) {
-      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById('tab-' + id).classList.add('active');
-      btn.classList.add('active');
-      if (id === 'exp') loadExperiments();
-      if (id === 'recommendations') loadNodeRecommendations();
+<script>
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const SHARD_RE = /-(\d{5})-of-\d{5}\.gguf$/i;
+
+  let nodes = [];
+  let lastRecs = [];
+  let lastInspect = null;
+  let hfModality = 'chat';
+
+  function toast(msg, isError = false, ms = 6000) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (isError ? ' error' : '');
+    el.textContent = msg;
+    $('toasts').appendChild(el);
+    setTimeout(() => el.remove(), ms);
+  }
+
+  async function api(path, opts) {
+    const r = await fetch(path, opts);
+    const text = await r.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    if (!r.ok) {
+      const d = data && data.detail !== undefined ? data.detail : data;
+      throw new Error(typeof d === 'string' ? d : JSON.stringify(d));
     }
+    return data;
+  }
+  const post = (path, body) => api(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
 
-    async function refreshCluster() {
-      const res = await fetch('/api/cluster/nodes');
-      cachedNodes = await res.json();
-      const grid = document.getElementById('nodes-grid');
-      const nodeSel = document.getElementById('launch-node');
-      const recSel = document.getElementById('rec-node-select');
-      const prevRecNode = recSel.value;
+  function setOptions(sel, items, keep = true) {
+    const prev = sel.value;
+    sel.innerHTML = '';
+    items.forEach(([value, label]) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = label;
+      sel.appendChild(o);
+    });
+    if (keep && items.some(([v]) => v === prev)) sel.value = prev;
+  }
 
-      grid.innerHTML = '';
-      nodeSel.innerHTML = '';
-      recSel.innerHTML = '';
+  // ---------------- Tabs ----------------
+  function showTab(id) {
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+    $('tab-' + id).classList.add('active');
+    if (id === 'tele') loadTelemetry();
+    if (id === 'rec') loadRecommendations();
+  }
 
-      cachedNodes.forEach(n => {
-        const hw = n.hardware || {};
-        const opt = document.createElement('option');
-        opt.value = n.name;
-        opt.textContent = `${n.name} (${n.host_ip})`;
-        nodeSel.appendChild(opt);
-        recSel.appendChild(opt.cloneNode(true));
+  // ---------------- Cluster ----------------
+  const nodeByName = name => nodes.find(n => n.name === name);
+  const hwOf = n => (n && n.hardware) || {};
 
-        const files = (hw.local_models || []).map(m => `${m.filename} (${m.size_gb}GB)`).join(', ') || 'None in ./models';
-        grid.innerHTML += `
-          <div class="card">
-            <h3>${n.name} <span class="badge ${n.online ? 'ok' : 'err'}">${n.online ? 'ONLINE' : 'OFFLINE'}</span></h3>
-            <div><b>IP:</b> ${n.host_ip} (${n.role})</div>
-            <div><b>CPU:</b> ${hw.cpu_model || 'N/A'}</div>
-            <div><b>Cores / NUMA:</b> ${hw.physical_cores || '?'} physical / ${hw.numa_nodes || '?'} NUMA</div>
-            <div><b>SIMD:</b> ${(hw.simd_flags || []).join(', ') || 'None'}</div>
-            <div><b>RAM:</b> ${hw.avail_ram_gb || 0} GB free / ${hw.total_ram_gb || 0} GB total</div>
-            <div><b>Rec Quant:</b> ${hw.recommended_quant || 'N/A'}</div>
-            <div style="margin-top:6px;font-size:12px;color:#94a3b8"><b>Local GGUFs:</b> ${files}</div>
-          </div>`;
-      });
+  function renderNodes() {
+    $('nodes-grid').innerHTML = nodes.map(n => {
+      const hw = hwOf(n);
+      const models = (hw.local_models || []).filter(m => !m.is_companion);
+      const files = models.map(m => `${esc(m.filename)} (${m.size_gb}GB)`).join('<br>') || 'None in ./models';
+      return `
+        <div class="card">
+          <h3>${esc(n.name)} <span class="badge ${n.online ? 'ok' : 'err'}">${esc((n.status || (n.online ? 'online' : 'offline')).toUpperCase())}</span></h3>
+          <div><b>IP:</b> ${esc(n.host_ip)} (${esc(n.role)})</div>
+          ${n.online ? `
+          <div><b>CPU:</b> ${esc(hw.cpu_model || 'N/A')}</div>
+          <div><b>Cores / NUMA:</b> ${esc(hw.physical_cores ?? '?')} physical / ${esc(hw.numa_nodes ?? '?')} NUMA</div>
+          <div><b>SIMD:</b> ${esc((hw.simd_flags || []).join(', ') || 'None')}</div>
+          <div><b>RAM:</b> ${esc(hw.avail_ram_gb ?? 0)} GB free / ${esc(hw.total_ram_gb ?? 0)} GB total</div>
+          <div><b>Rec quant:</b> ${esc(hw.recommended_quant || 'N/A')}</div>
+          <div class="muted" style="margin-top:6px"><b>Local models:</b><br>${files}</div>` :
+          `<div class="muted">${esc(n.error || 'Agent unreachable')}</div>`}
+        </div>`;
+    }).join('');
+  }
 
-      if (prevRecNode && cachedNodes.some(n => n.name === prevRecNode)) {
-        recSel.value = prevRecNode;
-      }
-
-      updateModelDropdown();
-      loadEndpoints();
-    }
-
-    function updateModelDropdown() {
-      const nodeName = document.getElementById('launch-node').value;
-      const node = cachedNodes.find(n => n.name === nodeName);
-      const fileSel = document.getElementById('launch-file');
-      fileSel.innerHTML = '';
-      const models = (node && node.hardware && node.hardware.local_models) || [];
-      if (!models.length) {
-        fileSel.innerHTML = '<option value="">-- No .gguf files in ./models --</option>';
-        return;
-      }
-      models.forEach(m => {
-        const o = document.createElement('option');
-        o.value = m.filename;
-        o.textContent = `${m.filename} (${m.size_gb} GB)`;
-        fileSel.appendChild(o);
-      });
-      document.getElementById('launch-alias').value = models[0].filename.replace('.gguf', '');
-    }
-
-    async function launchServer() {
-      const body = {
-        node_name: document.getElementById('launch-node').value,
-        model_file: document.getElementById('launch-file').value,
-        alias: document.getElementById('launch-alias').value,
-        port: parseInt(document.getElementById('launch-port').value) || null,
-        threads: parseInt(document.getElementById('launch-threads').value) || null,
-        ctx_size: parseInt(document.getElementById('launch-ctx').value) || 4096
-      };
-      const r = await fetch('/api/cluster/launch', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(body)
-      });
-      if (!r.ok) { alert('Launch failed: ' + await r.text()); return; }
-      alert('Server started and registered in Open-WebUI!');
-      refreshCluster();
-    }
-
-    async function loadEndpoints() {
-      const r = await fetch('/api/cluster/endpoints');
-      const eps = await r.json();
-      const tbody = document.getElementById('endpoints-body');
-      tbody.innerHTML = eps.map(e => `
+  function renderServers() {
+    const rows = nodes.flatMap(n => (n.containers || []).map(c => ({ n, c })));
+    $('servers-body').innerHTML = rows.map(({ n, c }) => {
+      const running = c.status === 'running';
+      const url = c.host_port ? `http://${n.host_ip}:${c.host_port}` : '-';
+      const attrs = `data-node="${esc(n.name)}" data-name="${esc(c.name)}"`;
+      return `
         <tr>
-          <td>${e.node_name}</td>
-          <td><b>${e.alias}</b></td>
-          <td>${e.url}</td>
-          <td><span class="badge ${e.health === 'ok' ? 'ok' : 'err'}">${e.health}</span></td>
-          <td><code>${e.flags || ''}</code></td>
-          <td><button class="danger" onclick="stopEndpoint(${e.id})">Stop &amp; Remove</button></td>
-        </tr>`).join('');
-    }
+          <td>${esc(n.name)}</td>
+          <td><b>${esc(c.alias)}</b><div class="muted">${esc(c.model_file || '')}</div></td>
+          <td>${esc(c.engine)}</td>
+          <td>${esc(url)}</td>
+          <td><span class="badge ${running ? 'ok' : 'err'}">${esc(c.status)}</span></td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap">
+            ${running
+              ? `<button data-act="ct" data-op="stop" ${attrs}>Stop</button>
+                 <button data-act="ct" data-op="restart" ${attrs}>Restart</button>`
+              : `<button data-act="ct" data-op="start" ${attrs}>Start</button>`}
+            <button data-act="ct" data-op="logs" ${attrs}>Logs</button>
+            <button class="danger" data-act="ct" data-op="remove" ${attrs}>Remove</button>
+          </td>
+        </tr>`;
+    }).join('') || '<tr><td colspan="6">No servers running.</td></tr>';
+  }
 
-    async function stopEndpoint(id) {
-      await fetch('/api/cluster/stop/' + id, { method: 'POST' });
-      refreshCluster();
-    }
+  function updateNodeSelects() {
+    const items = nodes.map(n => [n.name, `${n.name} (${n.host_ip})${n.online ? '' : ' - offline'}`]);
+    setOptions($('launch-node'), items);
+    setOptions($('rec-node'), items);
+    updateLaunchFiles();
+  }
 
-    async function searchHF() {
-      const q = document.getElementById('hf-query').value;
-      const r = await fetch('/api/hf/search?q=' + encodeURIComponent(q));
-      const list = await r.json();
-      document.getElementById('hf-results').innerHTML = list.map(m =>
-        `<div style="margin:6px 0"><b>${m.id}</b> (↓ ${m.downloads})
-          <button class="primary" onclick="inspectHF('${m.id}')">Inspect Fit</button></div>`
-      ).join('');
-    }
+  function updateLaunchFiles() {
+    const hw = hwOf(nodeByName($('launch-node').value));
+    const all = hw.local_models || [];
+    const models = all.filter(m => {
+      if (m.is_companion) return false;
+      const s = SHARD_RE.exec(m.filename);
+      return !s || s[1] === '00001';   // only offer the first shard of split GGUFs
+    });
+    setOptions($('launch-file'),
+      models.length ? models.map(m => [m.filename, `${m.filename} (${m.size_gb} GB, ${m.engine})`])
+                    : [['', '-- no models on this node --']], false);
+    const projectors = all.filter(m => m.filename.toLowerCase().includes('mmproj'));
+    setOptions($('launch-mmproj'),
+      [['', 'No projector']].concat(projectors.map(m => [m.filename, m.filename])), false);
+    syncAlias();
+  }
 
-    async function inspectHF(repoId) {
-      const r = await fetch('/api/hf/inspect?repo_id=' + encodeURIComponent(repoId));
-      const data = await r.json();
-      let rows = data.files.map(f => {
-        const fits = Object.entries(f.node_fit).map(([k, v]) => `<b>${k}:</b> ${v}`).join('<br>');
-        const btns = cachedNodes.map(n =>
-          `<button class="primary" onclick="downloadToNode('${n.name}','${repoId}','${f.filename}')">Download to ${n.name}</button>`
-        ).join(' ');
-        return `<tr><td>${f.filename}</td><td>${f.size_gb} GB</td><td>${fits}</td><td>${btns}</td></tr>`;
-      }).join('');
-      document.getElementById('hf-inspect').innerHTML = `<table><thead><tr><th>File</th><th>Size</th><th>Cluster Fit</th><th>Download</th></tr></thead><tbody>${rows}</tbody></table>`;
-    }
+  function syncAlias() {
+    const f = $('launch-file').value;
+    if (f) $('launch-alias').value = f.split('/').pop().replace(/\.gguf$/i, '').replace(SHARD_RE, '');
+  }
 
-    async function downloadToNode(nodeName, repoId, filename, mmprojFile = null) {
-      const r = await fetch('/api/cluster/download', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          node_name: nodeName,
-          repo_id: repoId,
-          filename: filename,
-          mmproj_file: mmprojFile || null
-        })
+  async function refreshCluster({ form = false } = {}) {
+    try {
+      nodes = await api('/api/cluster/nodes');
+    } catch (e) {
+      toast('Cluster refresh failed: ' + e.message, true);
+      return;
+    }
+    renderNodes();
+    renderServers();
+    if (form) updateNodeSelects();
+  }
+
+  async function registerNode() {
+    try {
+      await post('/api/cluster/nodes', {
+        name: $('reg-name').value.trim(),
+        host_ip: $('reg-ip').value.trim(),
+        port: parseInt($('reg-port').value) || 8090,
+        role: $('reg-role').value,
       });
-      if (!r.ok) {
-        alert('Download request failed: ' + await r.text());
-        return false;
+      toast('Node registered');
+      await refreshCluster({ form: true });
+    } catch (e) { toast('Register failed: ' + e.message, true); }
+  }
+
+  async function launchServer(btn) {
+    const node = $('launch-node').value;
+    const model_file = $('launch-file').value;
+    if (!node || !model_file) { toast('Pick a node and a model first', true); return; }
+    btn.disabled = true;
+    try {
+      const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, {
+        model_file,
+        alias: $('launch-alias').value.trim() || null,
+        port: parseInt($('launch-port').value) || null,
+        threads: parseInt($('launch-threads').value) || null,
+        ctx_size: parseInt($('launch-ctx').value) || 4096,
+        extra_flags: $('launch-flags').value.trim(),
+        mmproj_file: $('launch-mmproj').value || null,
+      });
+      toast(`Started ${res.alias} on ${node}:${res.port}`);
+      await refreshCluster();
+    } catch (e) { toast('Launch failed: ' + e.message, true, 12000); }
+    btn.disabled = false;
+  }
+
+  async function containerAction(node, name, op) {
+    if (op === 'remove' && !confirm(`Remove container ${name}?`)) return;
+    try {
+      const res = await post(`/api/nodes/${encodeURIComponent(node)}/containers/${encodeURIComponent(name)}/${op}`);
+      if (op === 'logs') {
+        $('logs-wrap').style.display = 'block';
+        $('logs-title').textContent = `Logs: ${name} @ ${node}`;
+        $('logs-pre').textContent = res.logs || '(empty)';
+      } else {
+        toast(`${op}: ${name}`);
+        await refreshCluster();
       }
-      const extra = mmprojFile ? ` (+ ${mmprojFile})` : '';
-      alert(`Downloading ${filename}${extra} to ${nodeName} ./models/ in background.`);
-      return true;
+    } catch (e) { toast(`${op} failed: ${e.message}`, true); }
+  }
+
+  // ---------------- Hugging Face ----------------
+  async function hfSearch() {
+    hfModality = $('hf-modality').value;
+    $('hf-results').textContent = 'Searching...';
+    $('hf-inspect').innerHTML = '';
+    try {
+      const q = encodeURIComponent($('hf-query').value);
+      const list = await api(`/api/hf/search?q=${q}&modality=${hfModality}`);
+      $('hf-results').innerHTML = list.map(m => `
+        <div style="margin:6px 0">
+          <b>${esc(m.repo_id)}</b> <span class="muted">(↓ ${esc(m.downloads)}, ${esc(m.pipeline_tag)})</span>
+          <button class="primary" data-act="inspect" data-repo="${esc(m.repo_id)}">Inspect fit</button>
+        </div>`).join('') || 'No results.';
+    } catch (e) { $('hf-results').textContent = ''; toast('Search failed: ' + e.message, true); }
+  }
+
+  async function hfInspect(repo) {
+    $('hf-inspect').textContent = 'Inspecting...';
+    try {
+      lastInspect = await api(`/api/hf/inspect?repo_id=${encodeURIComponent(repo)}`);
+    } catch (e) { $('hf-inspect').textContent = ''; toast('Inspect failed: ' + e.message, true); return; }
+    const rows = lastInspect.groups.map((g, gi) => {
+      const fits = Object.entries(g.node_fit).map(([k, v]) => `<b>${esc(k)}:</b> ${esc(v)}`).join('<br>');
+      const btns = nodes.map(n =>
+        `<button class="primary" data-act="hf-dl" data-node="${esc(n.name)}" data-group="${gi}">Download to ${esc(n.name)}</button>`
+      ).join(' ');
+      const label = g.files.length > 1 ? `${g.name} <span class="badge warn">${g.files.length} shards</span>` : g.name;
+      return `<tr><td>${label}</td><td>${g.size_gb} GB</td><td>${fits}</td><td>${btns}</td></tr>`;
+    }).join('');
+    const mm = lastInspect.mmproj.length
+      ? `<div class="muted" style="margin-top:6px">Projector files in repo (downloaded automatically for chat models): ${lastInspect.mmproj.map(esc).join(', ')}</div>` : '';
+    $('hf-inspect').innerHTML = `
+      <table><thead><tr><th>File</th><th>Total size</th><th>Cluster fit</th><th>Download</th></tr></thead>
+      <tbody>${rows}</tbody></table>${mm}`;
+  }
+
+  async function downloadFiles(node, repo, files, modality) {
+    toast(`Downloading ${files.length} file(s) to ${node}... this can take a while`, false, 8000);
+    for (const filename of files) {
+      await post(`/api/nodes/${encodeURIComponent(node)}/download`, { repo_id: repo, filename, modality });
     }
+    toast(`Download finished on ${node}`);
+    refreshCluster({ form: true });
+  }
 
-    function toggleCompatSort() {
-      compatSortDir = compatSortDir === 'desc' ? 'asc' : 'desc';
-      document.getElementById('compat-sort-icon').textContent = compatSortDir === 'desc' ? '▼' : '▲';
-      renderRecommendationsTable();
+  function hfDownload(node, gi) {
+    const g = lastInspect.groups[gi];
+    downloadFiles(node, lastInspect.repo_id, g.files, hfModality)
+      .catch(e => toast('Download failed: ' + e.message, true, 12000));
+  }
+
+  // ---------------- Recommendations ----------------
+  async function loadRecommendations() {
+    const node = $('rec-node').value || (nodes[0] && nodes[0].name);
+    if (!node) return;
+    const modality = $('rec-modality').value;
+    const sort = $('rec-sort').value;
+    $('rec-body').innerHTML = `<tr><td colspan="7">Querying Hugging Face and scoring ${esc(modality)} models for ${esc(node)}...</td></tr>`;
+    try {
+      lastRecs = await api(`/api/nodes/${encodeURIComponent(node)}/recommendations?modality=${modality}&sort_by=${sort}`);
+    } catch (e) {
+      $('rec-body').innerHTML = `<tr><td colspan="7" style="color:#fca5a5">${esc(e.message)}</td></tr>`;
+      return;
     }
+    const hw = hwOf(nodeByName(node));
+    $('rec-summary').textContent =
+      `${node} [${modality}]: ${hw.avail_ram_gb ?? '?'} GB free RAM | SIMD: ${(hw.simd_flags || []).join(', ') || 'none'}`;
+    if (!lastRecs.length) {
+      $('rec-body').innerHTML = `<tr><td colspan="7">No ${esc(modality)} models fit in free RAM on ${esc(node)}.</td></tr>`;
+      return;
+    }
+    $('rec-body').innerHTML = lastRecs.map((m, i) => {
+      const cls = m.compat_score >= 75 ? 'ok' : (m.compat_score >= 50 ? 'warn' : 'err');
+      return `
+        <tr>
+          <td><b>#${i + 1}</b></td>
+          <td><b>${esc(m.repo_id)}</b><div class="muted">${esc(m.filename)}</div></td>
+          <td>${esc(m.pipeline_tag)}<div class="muted">${esc(m.engine)}</div></td>
+          <td>${esc(m.size_gb)} GB / ~${esc(m.est_ram_gb)} GB</td>
+          <td>${esc(m.est_speed)}</td>
+          <td><span class="badge ${cls}">${esc(m.compat_score)}/100</span></td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap">
+            <button data-act="rec-dl" data-idx="${i}">Download</button>
+            <button class="primary" data-act="rec-dl" data-idx="${i}" data-launch="1">Download &amp; Launch</button>
+          </td>
+        </tr>`;
+    }).join('');
+  }
 
-    function renderRecommendationsTable() {
-      const tbody = document.getElementById('rec-table-body');
-      if (!currentRecData || !currentRecData.recommendations || !currentRecData.recommendations.length) return;
-
-      const nodeName = currentRecData.node;
-      const rows = [...currentRecData.recommendations];
-
-      if (compatSortDir !== 'none') {
-        rows.sort((a, b) => {
-          const diff = (Number(a.compat_score) || 0) - (Number(b.compat_score) || 0);
-          return compatSortDir === 'desc' ? -diff : diff;
+  async function recDownload(idx, launch) {
+    const m = lastRecs[idx];
+    const node = $('rec-node').value;
+    try {
+      await downloadFiles(node, m.repo_id, [m.filename], m.modality);
+      if (launch) {
+        const alias = m.filename.split('/').pop().replace(/\.gguf$/i, '').replace(SHARD_RE, '');
+        const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, {
+          model_file: m.filename, alias, ctx_size: 4096,
         });
+        toast(`Started ${res.alias} on ${node}:${res.port}`);
+        await refreshCluster({ form: true });
       }
+    } catch (e) { toast('Failed: ' + e.message, true, 12000); }
+  }
 
-      tbody.innerHTML = rows.map((m, idx) => {
-        const score = m.compat_score ?? 0;
-        const badgeClass = score >= 75 ? 'ok' : (score >= 50 ? '' : 'err');
-        const badgeStyle = (score >= 50 && score < 75)
-          ? 'background:#78350f; color:#fde68a;'
-          : '';
-        const mmprojArg = m.mmproj_file ? `'${m.mmproj_file}'` : 'null';
-
-        return `
-          <tr>
-            <td><strong>#${idx + 1}</strong></td>
-            <td>
-              <div><strong>${m.repo}</strong></div>
-              <div style="font-size:12px; color:#94a3b8;">${m.file} (${m.params})</div>
-              ${m.mmproj_file ? `<div style="font-size:11px; color:#38bdf8;">Projector: ${m.mmproj_file}</div>` : ''}
-            </td>
-            <td>${m.tier}</td>
-            <td>${m.ram_gb} GB (${m.ram_utilization_pct}%)</td>
-            <td>~${m.est_tok_per_sec} tok/s</td>
-            <td>
-              <span class="badge ${badgeClass}" style="${badgeStyle}">${score}/100 — ${m.compat_tier || 'Fit'}</span>
-              <div style="font-size:11px; color:#94a3b8; margin-top:4px;">${m.compat_reason || ''}</div>
-            </td>
-            <td style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button onclick="downloadToNode('${nodeName}', '${m.repo}', '${m.file}', ${mmprojArg})">Download</button>
-              <button class="primary" onclick="downloadAndLaunch('${nodeName}', '${m.repo}', '${m.file}', ${m.recommended_threads || 'null'}, ${mmprojArg})">Download &amp; Launch</button>
-            </td>
-          </tr>
-        `;
-      }).join('');
-    }
-
-    async function loadNodeRecommendations() {
-      const nodeSelect = document.getElementById('rec-node-select');
-      const modSelect = document.getElementById('rec-modality-select');
-      const nodeName = nodeSelect.value || (cachedNodes[0] && cachedNodes[0].name) || 'ai-bob';
-      const modality = modSelect ? modSelect.value : 'chat';
-      const tbody = document.getElementById('rec-table-body');
-
-      tbody.innerHTML = `<tr><td colspan="7">Querying Hugging Face &amp; scoring ${modality.toUpperCase()} models for ${nodeName}...</td></tr>`;
-
-      try {
-        const r = await fetch(`/api/nodes/${encodeURIComponent(nodeName)}/recommendations?modality=${encodeURIComponent(modality)}`);
-        if (!r.ok) {
-          tbody.innerHTML = `<tr><td colspan="7" style="color:#fca5a5">Backend error (${r.status}): ${await r.text()}</td></tr>`;
-          return;
-        }
-        currentRecData = await r.json();
-
-        document.getElementById('rec-node-summary').textContent =
-          `${currentRecData.node} [${currentRecData.modality.toUpperCase()}]: ${currentRecData.free_ram_gb} GB free RAM | AVX2: ${currentRecData.avx2 ? 'Yes (Q4_K_M optimal)' : 'No (Q4_0 optimal)'}`;
-
-        if (!currentRecData.recommendations || !currentRecData.recommendations.length) {
-          tbody.innerHTML = `<tr><td colspan="7">No recommended ${currentRecData.modality} models fit within ${currentRecData.free_ram_gb} GB free RAM on ${currentRecData.node}.</td></tr>`;
-          return;
-        }
-
-        renderRecommendationsTable();
-      } catch (err) {
-        tbody.innerHTML = `<tr><td colspan="7" style="color:#fca5a5">Request failed: ${err}</td></tr>`;
-      }
-    }
-
-    async function downloadAndLaunch(nodeName, repoId, filename, threads, mmprojFile = null) {
-      const ok = await downloadToNode(nodeName, repoId, filename, mmprojFile);
-      if (!ok) return;
-
-      const alias = filename.replace('.gguf', '');
-      const r = await fetch('/api/cluster/launch', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          node_name: nodeName,
-          model_file: filename,
-          alias: alias,
-          port: null,
-          threads: threads,
-          ctx_size: 4096,
-          mmproj_file: mmprojFile || null
-        })
-      });
-      if (!r.ok) {
-        alert('Download started, but launch failed (if the GGUF is still downloading, wait for it to appear in Local GGUFs on Tab 1 and click Start Server): ' + await r.text());
-        return;
-      }
-      alert(`Started ${alias} on ${nodeName} and registered in Open-WebUI!`);
-      refreshCluster();
-    }
-
-    async function loadExperiments() {
-      const r = await fetch('/api/experiments');
-      const rows = await r.json();
-      document.getElementById('exp-body').innerHTML = rows.map(x => `
+  // ---------------- Telemetry ----------------
+  async function loadTelemetry() {
+    try {
+      const rows = await api('/api/telemetry?limit=100');
+      $('tele-body').innerHTML = rows.map(x => `
         <tr>
-          <td>${x.timestamp}</td><td>${x.node_name}</td><td>${x.model_alias}</td>
-          <td>${x.prompt_tokens}</td><td>${x.completion_tokens}</td>
-          <td>${x.ttft_sec}s</td><td>${x.total_sec}s</td><td><b>${x.tokens_per_sec}</b></td>
-          <td>${x.status} ${x.error_detail || ''}</td>
+          <td>${esc(new Date(x.timestamp * 1000).toLocaleString())}</td>
+          <td>${esc(x.node_name)}</td><td>${esc(x.model_alias)}</td><td>${esc(x.modality)}</td>
+          <td>${esc(x.prompt_tokens)}</td><td>${esc(x.completion_tokens)}</td>
+          <td>${(x.ttft_ms / 1000).toFixed(2)}</td><td>${(x.total_ms / 1000).toFixed(2)}</td>
+          <td><b>${esc(x.tokens_per_sec)}</b></td>
+          <td>${esc(x.status)} ${esc(x.error_detail || '')}</td>
         </tr>`).join('');
-    }
+    } catch (e) { toast('Telemetry failed: ' + e.message, true); }
+  }
 
-    refreshCluster();
-  </script>
+  // ---------------- Wiring ----------------
+  document.addEventListener('click', e => {
+    const tab = e.target.closest('[data-tab]');
+    if (tab) { showTab(tab.dataset.tab); return; }
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    const d = b.dataset;
+    switch (d.act) {
+      case 'register-node': registerNode(); break;
+      case 'launch': launchServer(b); break;
+      case 'ct': containerAction(d.node, d.name, d.op); break;
+      case 'hf-search': hfSearch(); break;
+      case 'inspect': hfInspect(d.repo); break;
+      case 'hf-dl': hfDownload(d.node, parseInt(d.group)); break;
+      case 'rec-load': loadRecommendations(); break;
+      case 'rec-dl': recDownload(parseInt(d.idx), !!d.launch); break;
+      case 'tele-load': loadTelemetry(); break;
+    }
+  });
+  $('launch-node').addEventListener('change', updateLaunchFiles);
+  $('launch-file').addEventListener('change', syncAlias);
+  $('rec-node').addEventListener('change', loadRecommendations);
+  $('rec-modality').addEventListener('change', loadRecommendations);
+  $('rec-sort').addEventListener('change', loadRecommendations);
+
+  refreshCluster({ form: true });
+  setInterval(() => {
+    if ($('tab-cluster').classList.contains('active')) refreshCluster();
+  }, 15000);
+</script>
 </body>
 </html>
