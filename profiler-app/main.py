@@ -485,6 +485,10 @@ async def api_local_spawn(req: SpawnRequest):
             "--diffusion-model", f"/models/{clean_rel}",
             "--vae-tiling",
         ]
+        if family:
+            cmd.extend(["--diffusion-model", f"/models/{clean_rel}"])
+        else:
+            cmd.extend(["-m", f"/models/{clean_rel}"])
         if vae_path:
             cmd.extend(["--vae", vae_path])
         if clip_l_path:
