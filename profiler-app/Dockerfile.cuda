@@ -1,0 +1,36 @@
+# ~/cpu-llm-lab/sd-cpp/Dockerfile.cuda
+# CUDA build of stable-diffusion.cpp for GTX 1070 (sm_61) and Quadro M4000 (sm_52).
+# CUDA 12.4 still supports both architectures.
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git clone --depth 1 --recursive https://github.com/leejet/stable-diffusion.cpp.git .
+
+# Newer revisions use SD_CUDA, older ones SD_CUBLAS; passing both is harmless.
+RUN cmake -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DSD_BUILD_SERVER=ON \
+      -DSD_CUDA=ON \
+      -DSD_CUBLAS=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="52;61" \
+      -DSD_BUILD_SHARED_LIBS=OFF \
+    && cmake --build build --config Release --target sd-server -j"$(nproc)"
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/build/bin/sd-server /usr/local/bin/sd-server
+RUN chmod +x /usr/local/bin/sd-server && mkdir -p /models /output
+
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/sd-server"]

@@ -1,0 +1,136 @@
+# docker-compose.gpu-nvidia.yml
+#
+# Nvidia GPU variant of docker-compose.yml (GTX 1070 = Pascal sm_61, Quadro M4000 = Maxwell sm_52).
+#
+# Prereqs on every GPU node:
+#   1. Nvidia driver installed            -> `nvidia-smi` works on the host
+#   2. nvidia-container-toolkit installed -> sudo nvidia-ctk runtime configure --runtime=docker
+#                                            sudo systemctl restart docker
+#   3. Test: docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
+#
+# Usage:
+#   Build the CUDA stable-diffusion.cpp image once per node:
+#     docker compose -f docker-compose.gpu-nvidia.yml --profile build build
+#   Central node:
+#     docker compose -f docker-compose.gpu-nvidia.yml --profile central up -d --build
+#   Worker node:
+#     docker compose -f docker-compose.gpu-nvidia.yml --profile worker up -d --build
+#
+# Optional .env additions:
+#   GPU_DEVICE_IDS=0,1     # which GPUs spawned model containers may use (blank = all)
+#   N_GPU_LAYERS=99        # layers offloaded to GPU (99 = everything that fits)
+
+x-gpu-env: &gpu-env
+  GPU_ENABLED: "true"
+  GPU_DEVICE_IDS: ${GPU_DEVICE_IDS:-}
+  N_GPU_LAYERS: ${N_GPU_LAYERS:-99}
+  # CUDA 12.x images: Maxwell/Pascal are supported. CUDA 13 dropped them, so pin if :server-cuda ever moves to 13.
+  LLAMA_IMAGE: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+  SD_IMAGE: ${SD_IMAGE:-cpu-llm-lab-sd-server-cuda:latest}
+
+# Gives the profiler container nvidia-smi so it can report GPUs/VRAM (utility capability only, no compute needed).
+x-gpu-utility: &gpu-utility
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: all
+          capabilities: [gpu, utility]
+
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    profiles: ["central"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${WEBUI_PORT}:8080"
+    environment:
+      - OPENAI_API_BASE_URLS=http://profiler-hub:8090/v1
+      - OPENAI_API_KEYS=sk-local-lab
+      - ENABLE_OLLAMA_API=false
+      - AIOHTTP_CLIENT_TIMEOUT=${AIOHTTP_CLIENT_TIMEOUT}
+      - AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST=30
+      - WEBUI_NAME=CPU LLM Cluster Lab (GPU)
+      - ENABLE_RAG_WEB_SEARCH=True
+      - RAG_WEB_SEARCH_ENGINE=searxng
+      - SEARXNG_QUERY_URL=http://searxng:8888/search?q=<query>
+      - RAG_WEB_SEARCH_RESULT_COUNT=5
+      - RAG_WEB_SEARCH_CONCURRENT_REQUESTS=10
+    volumes:
+      - ./data/open-webui:/app/backend/data
+    depends_on:
+      - profiler-hub
+
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: searxng
+    profiles: ["central"]
+    restart: unless-stopped
+    ports:
+      - "8888:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      - SEARXNG_BASE_URL=${SEARXNG_BASE_URL}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+
+  profiler-hub:
+    build: ./profiler-app
+    container_name: profiler-hub
+    profiles: ["central"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PROFILER_PORT}:8090"
+    environment:
+      <<: *gpu-env
+      ROLE: central
+      MODELS_DIR: /models
+      DATA_DIR: /data
+    volumes:
+      - ./models:/models
+      - /mnt/ai-ssd/huggingface/hub:/models/hf_hub
+      - ./data:/data
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    deploy: *gpu-utility
+
+  worker-agent:
+    build: ./profiler-app
+    container_name: llama-worker-agent
+    profiles: ["worker"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PROFILER_PORT}:8090"
+    environment:
+      <<: *gpu-env
+      ROLE: worker
+      MODELS_DIR: /models
+      DATA_DIR: /data
+    volumes:
+      - ./models:/models
+      - ./data:/data
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    deploy: *gpu-utility
+
+  # Build-only helper: produces the CUDA stable-diffusion.cpp image that main.py spawns for image models.
+  sd-server-cuda:
+    build:
+      context: ./sd-cpp
+      dockerfile: Dockerfile.cuda
+    image: cpu-llm-lab-sd-server-cuda:latest
+    profiles: ["build"]

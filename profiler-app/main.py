@@ -20,6 +20,23 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from huggingface_hub import HfApi, hf_hub_download
 
+
+#
+# CONFIGURE GPU
+#
+from docker.types import DeviceRequest
+
+GPU_ENABLED = os.getenv("GPU_ENABLED", "false").lower() == "true"
+GPU_DEVICE_IDS = [x.strip() for x in os.getenv("GPU_DEVICE_IDS", "").split(",") if x.strip()]
+N_GPU_LAYERS = os.getenv("N_GPU_LAYERS", "99")
+
+def gpu_device_requests():
+    if not GPU_ENABLED:
+        return None
+    if GPU_DEVICE_IDS:
+        return [DeviceRequest(device_ids=GPU_DEVICE_IDS, capabilities=[["gpu"]])]
+    return [DeviceRequest(count=-1, capabilities=[["gpu"]])]
+
 # =============================================================================
 # CONFIGURATION & CONSTANTS
 # =============================================================================
@@ -515,7 +532,11 @@ async def api_local_spawn(req: SpawnRequest):
             "--threads", str(threads),
             "--batch-size", str(req.batch_size),
             "--metrics",
+            "--split-mode", "layer", 
+            "--tensor-split", "1,1",
         ]
+        if GPU_ENABLED and not any(f in req.extra_flags for f in ("-ngl", "--n-gpu-layers")):
+            cmd.extend(["-ngl", N_GPU_LAYERS])
         if req.mmproj_file:
             mm_rel = resolve_model_rel(req.mmproj_file)
             if (MODELS_DIR / mm_rel).exists():
@@ -529,6 +550,7 @@ async def api_local_spawn(req: SpawnRequest):
             image=image,
             name=container_name,
             command=cmd,
+            device_requests=gpu_device_requests(),
             detach=True,
             restart_policy={"Name": "unless-stopped"},
             ports={"8080/tcp": port},

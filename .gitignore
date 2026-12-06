@@ -6,4 +6,16 @@ __pycache__/
 *.db
 searxng/limiter.toml
 searxng/uwsgi.ini
-
+# Ignore model weights and heavy artifacts
+/models/
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+*.h5
+node_modules/
+__pycache__/
+*.log
