@@ -87,10 +87,13 @@ COMPANION_RECIPES = {
         "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
     "krea2": {
-    "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", "wan_2.1_vae.safetensors"),
-    "llm": ("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"),
+    "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", "wan_2.1_vae.safetensors",
+        "Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
+    "llm": ("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "Qwen3-VL-4B-Instruct-Q4_K_M.gguf",
+        "Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_fp8_scaled.safetensors", "qwen3vl_4b_fp8_scaled.safetensors"),
     "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
-},
+
+    },
 }
 
 app = FastAPI(title="CPU LLM & Diffusion Cluster Lab")
