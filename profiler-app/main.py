@@ -86,6 +86,11 @@ COMPANION_RECIPES = {
         "llm": ("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"),
         "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
+    "krea2": {
+    "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", "wan_2.1_vae.safetensors"),
+    "llm": ("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "Qwen3-VL-4B-Instruct-Q4_K_M.gguf"),
+    "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
+},
 }
 
 app = FastAPI(title="CPU LLM & Diffusion Cluster Lab")
@@ -267,6 +272,8 @@ def inspect_local_hardware() -> Dict[str, Any]:
 # =============================================================================
 def detect_diffusion_family(name_hint: str) -> Optional[str]:
     low = name_hint.lower()
+    if re.search(r"krea[-_ ]?2", low):
+        return "krea2"
     if "z-image" in low or "z_image" in low:
         return "z-image"
     if "flux.2" in low or "flux2" in low or "flux-2" in low:
@@ -483,7 +490,7 @@ async def api_local_spawn(req: SpawnRequest):
             "--listen-port", "8080",
             "--threads", str(threads),
             "--diffusion-model", f"/models/{clean_rel}",
-            "--vae-tiling",
+            "--vae-tiling","--diffusion-fa"
         ]
         if family:
             cmd.extend(["--diffusion-model", f"/models/{clean_rel}"])
