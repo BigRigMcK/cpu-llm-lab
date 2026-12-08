@@ -272,10 +272,10 @@ def inspect_local_hardware() -> Dict[str, Any]:
 # =============================================================================
 def detect_diffusion_family(name_hint: str) -> Optional[str]:
     low = name_hint.lower()
-    if "lusty" in low:
-        return "flux1"
     if re.search(r"krea[-_ ]?2", low) or "krea" in low:
         return "krea2"
+    if "lusty" in low:
+        return "flux1"
     if "z-image" in low or "z_image" in low:
         return "z-image"
     if "flux.2" in low or "flux2" in low or "flux-2" in low:
@@ -507,7 +507,7 @@ async def api_local_spawn(req: SpawnRequest):
             "--listen-port", "8080",
             "--threads", str(threads),
             "--vae-tiling",
-            "--diffusion-fa",
+            "--attn-type", "off,diffusion=flash",
             "--sampling-method", sampling_method,
             "--cfg-scale", str(effective_cfg),
             "--strength", f"{clamped_strength:.2f}",
@@ -984,6 +984,14 @@ async def openai_chat_completions(request: Request):
         raise HTTPException(status_code=503, detail="No running llama-server containers found on cluster")
 
     target = next((b for b in backends if b["alias"] == requested_model), backends[0])
+
+    # Strip inline image_url blocks when forwarding to text-only llama-server containers
+    # so Open-WebUI attachments don't trigger mmproj errors during tool/chat calls.
+    for msg in body.get("messages", []):
+        if isinstance(msg.get("content"), list):
+            text_parts = [p.get("text", "") for p in msg["content"] if p.get("type") == "text"]
+            msg["content"] = "\n".join(text_parts)
+
     upstream_url = f"{target['base_url']}/v1/chat/completions"
 
     run_id = str(uuid.uuid4())
