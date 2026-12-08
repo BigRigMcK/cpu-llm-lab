@@ -193,6 +193,19 @@ def init_db():
 init_db()
 
 
+def get_registered_extra_args(alias: str) -> Dict[str, Any]:
+    conn = get_db()
+    row = conn.execute("SELECT extra_args FROM model_registry WHERE alias = ?", (alias,)).fetchone()
+    conn.close()
+    if not row or not row["extra_args"]:
+        return {}
+    try:
+        parsed = json.loads(row["extra_args"])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
 # =============================================================================
 # HARDWARE PROFILER (/proc & /sys)
 # =============================================================================
@@ -553,7 +566,7 @@ async def api_local_spawn(req: SpawnRequest):
             cmd.append("--vae-on-cpu")
         if scheduler:
             cmd.extend(["--scheduler", scheduler])
-        if req.seed is not None:
+        if req.seed is not None and req.seed != -1:
             cmd.extend(["--seed", str(req.seed)])
         if family:
             cmd.extend(["--diffusion-model", f"/models/{clean_rel}"])
@@ -578,7 +591,7 @@ async def api_local_spawn(req: SpawnRequest):
             "strength": round(clamped_strength, 2),
             "cfg_scale": effective_cfg,
             "sampling_method": sampling_method,
-            "scheduler": scheduler or "default",
+            "scheduler": scheduler or "",
             "seed": req.seed if req.seed is not None else -1,
             "vae_tiling": req.vae_tiling,
         })
@@ -1131,8 +1144,12 @@ async def openai_images_generations(request: Request):
     target = next((b for b in sd_backends if b["alias"] == requested_model), sd_backends[0])
     upstream_url = f"{target['base_url']}/v1/images/generations"
 
+    saved_cfg = get_registered_extra_args(target["alias"])
     body.setdefault("size", "512x512")
     body.setdefault("response_format", "b64_json")
+    for k in ("steps", "cfg_scale", "sampling_method", "scheduler", "seed"):
+        if k not in body and saved_cfg.get(k) not in (None, "", -1):
+            body[k] = saved_cfg[k]
 
     run_id = str(uuid.uuid4())
     t0 = time.perf_counter()
@@ -1191,8 +1208,12 @@ async def proxy_image_edits(request: Request):
     if not files:
         raise HTTPException(status_code=400, detail="Missing 'image' file in multipart form.")
 
+    saved_cfg = get_registered_extra_args(target["alias"])
     data.setdefault("size", "512x512")
     data.setdefault("response_format", "b64_json")
+    for k in ("steps", "strength", "cfg_scale", "sampling_method", "scheduler", "seed"):
+        if k not in data and saved_cfg.get(k) not in (None, "", -1):
+            data[k] = str(saved_cfg[k])
 
     run_id = str(uuid.uuid4())
     t0 = time.perf_counter()
