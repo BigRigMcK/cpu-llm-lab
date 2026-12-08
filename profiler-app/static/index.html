@@ -24,10 +24,16 @@
     th { background: #0f172a; color: #38bdf8; }
     input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
     input { cursor: text; }
+    input[type="checkbox"] { width: auto; cursor: pointer; }
     button:disabled { opacity: .5; cursor: wait; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: white; font-weight: 600; }
     button.danger { background: #991b1b; border-color: #ef4444; color: white; }
-    .row-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .row-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 11px; color: #94a3b8; font-weight: 600; }
+    .sub-box { margin-top: 12px; padding: 12px; background: #0f172a; border: 1px solid #334155; border-radius: 6px; }
+    .sub-box-title { font-size: 12px; font-weight: 700; color: #38bdf8; margin-bottom: 4px; }
+    details summary { cursor: pointer; color: #94a3b8; font-size: 12px; margin-top: 10px; }
     .muted { color: #94a3b8; font-size: 12px; }
     pre { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 10px; max-height: 320px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
     #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 420px; }
@@ -64,16 +70,142 @@
     <div class="card">
       <h3>Launch Server (llama.cpp or stable-diffusion.cpp, auto-detected)</h3>
       <div class="row-form">
-        <select id="launch-node"></select>
-        <select id="launch-file"></select>
-        <select id="launch-mmproj" title="Vision projector (optional)"></select>
-        <input id="launch-alias" placeholder="Model alias" size="26" />
+        <div class="field">
+          <label for="launch-node">Target Node</label>
+          <select id="launch-node"></select>
+        </div>
+        <div class="field">
+          <label for="launch-file">Model File</label>
+          <select id="launch-file"></select>
+        </div>
+        <div class="field" id="wrap-mmproj">
+          <label for="launch-mmproj">Vision Projector (LLM)</label>
+          <select id="launch-mmproj" title="Vision projector (optional)"></select>
+        </div>
+        <div class="field">
+          <label for="launch-alias">Model Alias</label>
+          <input id="launch-alias" placeholder="Model alias" size="26" />
+        </div>
       </div>
+
       <div class="row-form">
-        <input id="launch-port" type="number" placeholder="Port (auto)" style="width:110px" />
-        <input id="launch-threads" type="number" placeholder="Threads (auto)" style="width:120px" />
-        <input id="launch-ctx" type="number" value="32000" style="width:100px" title="Context size" />
-        <input id="launch-flags" placeholder="Extra flags, e.g. -fa --numa distribute" size="44" />
+        <div class="field">
+          <label for="launch-port">Port</label>
+          <input id="launch-port" type="number" placeholder="Auto (8081+)" style="width:110px" />
+        </div>
+        <div class="field">
+          <label for="launch-threads">CPU Threads</label>
+          <input id="launch-threads" type="number" placeholder="Auto" style="width:100px" />
+        </div>
+        <div class="field" id="wrap-ctx">
+          <label for="launch-ctx">Context Size</label>
+          <input id="launch-ctx" type="number" value="32000" style="width:100px" title="Context size" />
+        </div>
+        <div class="field" style="flex:1;min-width:240px">
+          <label for="launch-flags">Extra CLI Flags</label>
+          <input id="launch-flags" placeholder="e.g. -fa --numa distribute (or --clip-on-cpu for SD)" style="width:100%;box-sizing:border-box" />
+        </div>
+      </div>
+
+      <!-- Stable Diffusion Generation & Editing Settings -->
+      <div id="sd-settings-box" class="sub-box" style="display:none">
+        <div class="sub-box-title">
+          Image Generation &amp; Editing Settings (stable-diffusion.cpp)
+          <span id="sd-detected-fam" class="badge ok" style="margin-left:6px"></span>
+        </div>
+        <div class="muted">Applied to both <code>/v1/images/generations</code> (text-to-image) and <code>/v1/images/edits</code> (image-to-image).</div>
+
+        <div class="row-form">
+          <div class="field">
+            <label for="launch-sd-steps">Steps</label>
+            <input id="launch-sd-steps" type="number" min="1" max="150" value="8" style="width:85px" title="Denoising steps (e.g. 4-8 for distilled FLUX/Z-Image/Krea2, 20-30 for standard)" />
+          </div>
+          <div class="field">
+            <label for="launch-sd-strength">Edit Strength (img2img)</label>
+            <input id="launch-sd-strength" type="number" min="0.05" max="1.0" step="0.05" value="0.65" style="width:115px" title="0.05 = keep original image, 1.0 = full regeneration from noise" />
+          </div>
+          <div class="field">
+            <label for="launch-sd-cfg">CFG Scale</label>
+            <input id="launch-sd-cfg" type="number" min="0" max="30" step="0.5" value="1.0" style="width:90px" title="1.0 for distilled models (FLUX/Z-Image/Krea2), 4.5-7.5 for standard SD/SDXL" />
+          </div>
+          <div class="field">
+            <label for="launch-sd-sampler">Sampling Method</label>
+            <select id="launch-sd-sampler">
+              <option value="euler">euler (default)</option>
+              <option value="euler_a">euler_a</option>
+              <option value="dpm++2m">dpm++2m</option>
+              <option value="dpm++2mv2">dpm++2mv2</option>
+              <option value="dpm++2s_a">dpm++2s_a</option>
+              <option value="lcm">lcm</option>
+              <option value="tcd">tcd</option>
+              <option value="ddim_trailing">ddim_trailing</option>
+              <option value="heun">heun</option>
+              <option value="dpm2">dpm2</option>
+              <option value="ipndm">ipndm</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="launch-sd-scheduler">Scheduler</label>
+            <select id="launch-sd-scheduler">
+              <option value="">Auto (model default)</option>
+              <option value="simple">simple</option>
+              <option value="sgm_uniform">sgm_uniform</option>
+              <option value="karras">karras</option>
+              <option value="exponential">exponential</option>
+              <option value="ays">ays</option>
+              <option value="lcm">lcm</option>
+              <option value="discrete">discrete</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="launch-sd-seed">Seed (-1 = random)</label>
+            <input id="launch-sd-seed" type="number" value="-1" style="width:110px" />
+          </div>
+        </div>
+
+        <div class="row-form" style="margin-top:8px">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+            <input id="launch-sd-vae-tiling" type="checkbox" checked />
+            VAE Tiling (low RAM spike)
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+            <input id="launch-sd-offload" type="checkbox" />
+            Offload weights to CPU
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+            <input id="launch-sd-clip-cpu" type="checkbox" />
+            CLIP on CPU
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+            <input id="launch-sd-vae-cpu" type="checkbox" />
+            VAE on CPU
+          </label>
+        </div>
+
+        <details>
+          <summary>Optional Companion Encoder Overrides (auto-resolved from /models/companions by default)</summary>
+          <div class="row-form">
+            <div class="field">
+              <label for="launch-sd-vae">VAE (--vae)</label>
+              <select id="launch-sd-vae"></select>
+            </div>
+            <div class="field">
+              <label for="launch-sd-clipl">CLIP-L (--clip_l)</label>
+              <select id="launch-sd-clipl"></select>
+            </div>
+            <div class="field">
+              <label for="launch-sd-t5">T5-XXL (--t5xxl)</label>
+              <select id="launch-sd-t5"></select>
+            </div>
+            <div class="field">
+              <label for="launch-sd-llm">LLM Encoder (--llm)</label>
+              <select id="launch-sd-llm"></select>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="row-form" style="margin-top:12px">
         <button class="primary" id="launch-btn" data-act="launch">Start Server</button>
       </div>
     </div>
@@ -234,10 +366,11 @@
       const running = c.status === 'running';
       const url = c.host_port ? `http://${n.host_ip}:${c.host_port}` : '-';
       const attrs = `data-node="${esc(n.name)}" data-name="${esc(c.name)}"`;
+      const cfgNote = c.sd_config ? `<div class="muted">${esc(c.sd_config)}</div>` : '';
       return `
         <tr>
           <td>${esc(n.name)}</td>
-          <td><b>${esc(c.alias)}</b><div class="muted">${esc(c.model_file || '')}</div></td>
+          <td><b>${esc(c.alias)}</b><div class="muted">${esc(c.model_file || '')}</div>${cfgNote}</td>
           <td>${esc(c.engine)}</td>
           <td>${esc(url)}</td>
           <td><span class="badge ${running ? 'ok' : 'err'}">${esc(c.status)}</span></td>
@@ -271,15 +404,45 @@
     setOptions($('launch-file'),
       models.length ? models.map(m => [m.filename, `${m.filename} (${m.size_gb} GB, ${m.engine})`])
                     : [['', '-- no models on this node --']], false);
+
     const projectors = all.filter(m => m.filename.toLowerCase().includes('mmproj'));
     setOptions($('launch-mmproj'),
       [['', 'No projector']].concat(projectors.map(m => [m.filename, m.filename])), false);
-    syncAlias();
+
+    const companionOpts = [['', 'Auto (from recipe / none)']].concat(
+      all.map(m => [m.filename, m.filename])
+    );
+    setOptions($('launch-sd-vae'), companionOpts, false);
+    setOptions($('launch-sd-clipl'), companionOpts, false);
+    setOptions($('launch-sd-t5'), companionOpts, false);
+    setOptions($('launch-sd-llm'), companionOpts, false);
+
+    syncLaunchModelUI();
   }
 
-  function syncAlias() {
+  function syncLaunchModelUI() {
     const f = $('launch-file').value;
-    if (f) $('launch-alias').value = f.split('/').pop().replace(/\.gguf$/i, '').replace(SHARD_RE, '');
+    if (f) {
+      $('launch-alias').value = f.split('/').pop().replace(/\.(gguf|safetensors|ckpt)$/i, '').replace(SHARD_RE, '');
+    }
+
+    const hw = hwOf(nodeByName($('launch-node').value));
+    const meta = (hw.local_models || []).find(m => m.filename === f);
+    const isSd = meta ? meta.engine === 'sd' : /\.(safetensors|ckpt)$/i.test(f);
+
+    $('sd-settings-box').style.display = isSd ? 'block' : 'none';
+    $('wrap-mmproj').style.display = isSd ? 'none' : 'flex';
+    $('wrap-ctx').style.display = isSd ? 'none' : 'flex';
+
+    if (isSd) {
+      const defs = (meta && meta.sd_defaults) || { steps: 20, cfg_scale: 4.5, sampling_method: 'euler', scheduler: '', strength: 0.65 };
+      $('sd-detected-fam').textContent = (meta && meta.diffusion_family) ? `Family: ${meta.diffusion_family}` : 'Standard SD / SDXL';
+      $('launch-sd-steps').value = defs.steps ?? 20;
+      $('launch-sd-strength').value = defs.strength ?? 0.65;
+      $('launch-sd-cfg').value = defs.cfg_scale ?? 1.0;
+      $('launch-sd-sampler').value = defs.sampling_method || 'euler';
+      $('launch-sd-scheduler').value = defs.scheduler || '';
+    }
   }
 
   async function refreshCluster({ form = false } = {}) {
@@ -311,17 +474,46 @@
     const node = $('launch-node').value;
     const model_file = $('launch-file').value;
     if (!node || !model_file) { toast('Pick a node and a model first', true); return; }
+
+    const isSd = $('sd-settings-box').style.display !== 'none';
+    const payload = {
+      model_file,
+      alias: $('launch-alias').value.trim() || null,
+      port: parseInt($('launch-port').value) || null,
+      threads: parseInt($('launch-threads').value) || null,
+      extra_flags: $('launch-flags').value.trim(),
+    };
+
+    if (isSd) {
+      const stepsVal = parseInt($('launch-sd-steps').value);
+      const strengthVal = parseFloat($('launch-sd-strength').value);
+      const cfgVal = parseFloat($('launch-sd-cfg').value);
+      const seedVal = parseInt($('launch-sd-seed').value);
+
+      payload.engine = 'sd';
+      if (!Number.isNaN(stepsVal) && stepsVal > 0) payload.steps = stepsVal;
+      if (!Number.isNaN(strengthVal)) payload.strength = strengthVal;
+      if (!Number.isNaN(cfgVal)) payload.cfg_scale = cfgVal;
+      payload.sampling_method = $('launch-sd-sampler').value || 'euler';
+      payload.scheduler = $('launch-sd-scheduler').value || null;
+      if (!Number.isNaN(seedVal) && seedVal !== -1) payload.seed = seedVal;
+      payload.vae_tiling = $('launch-sd-vae-tiling').checked;
+      payload.offload_to_cpu = $('launch-sd-offload').checked;
+      payload.clip_on_cpu = $('launch-sd-clip-cpu').checked;
+      payload.vae_on_cpu = $('launch-sd-vae-cpu').checked;
+
+      if ($('launch-sd-vae').value) payload.vae_file = $('launch-sd-vae').value;
+      if ($('launch-sd-clipl').value) payload.clip_l_file = $('launch-sd-clipl').value;
+      if ($('launch-sd-t5').value) payload.t5xxl_file = $('launch-sd-t5').value;
+      if ($('launch-sd-llm').value) payload.llm_file = $('launch-sd-llm').value;
+    } else {
+      payload.ctx_size = parseInt($('launch-ctx').value) || 32000;
+      payload.mmproj_file = $('launch-mmproj').value || null;
+    }
+
     btn.disabled = true;
     try {
-      const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, {
-        model_file,
-        alias: $('launch-alias').value.trim() || null,
-        port: parseInt($('launch-port').value) || null,
-        threads: parseInt($('launch-threads').value) || null,
-        ctx_size: parseInt($('launch-ctx').value) || 4096,
-        extra_flags: $('launch-flags').value.trim(),
-        mmproj_file: $('launch-mmproj').value || null,
-      });
+      const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, payload);
       toast(`Started ${res.alias} on ${node}:${res.port}`);
       await refreshCluster();
     } catch (e) { toast('Launch failed: ' + e.message, true, 12000); }
@@ -438,10 +630,10 @@
     try {
       await downloadFiles(node, m.repo_id, [m.filename], m.modality);
       if (launch) {
-        const alias = m.filename.split('/').pop().replace(/\.gguf$/i, '').replace(SHARD_RE, '');
-        const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, {
-          model_file: m.filename, alias, ctx_size: 4096,
-        });
+        const alias = m.filename.split('/').pop().replace(/\.(gguf|safetensors|ckpt)$/i, '').replace(SHARD_RE, '');
+        const spawnBody = { model_file: m.filename, alias, engine: m.engine };
+        if (m.engine !== 'sd') spawnBody.ctx_size = 32000;
+        const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, spawnBody);
         toast(`Started ${res.alias} on ${node}:${res.port}`);
         await refreshCluster({ form: true });
       }
@@ -484,7 +676,7 @@
     }
   });
   $('launch-node').addEventListener('change', updateLaunchFiles);
-  $('launch-file').addEventListener('change', syncAlias);
+  $('launch-file').addEventListener('change', syncLaunchModelUI);
   $('rec-node').addEventListener('change', loadRecommendations);
   $('rec-modality').addEventListener('change', loadRecommendations);
   $('rec-sort').addEventListener('change', loadRecommendations);

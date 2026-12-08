@@ -68,29 +68,37 @@ COMPANION_RECIPES = {
     "z-image": {
         "vae": ("Comfy-Org/z_image_turbo", "split_files/vae/ae.safetensors", "ae.safetensors"),
         "llm": ("unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
-        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
+        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler", "scheduler": "", "strength": 0.65},
     },
     "flux2": {
         "vae": ("Comfy-Org/flux2-dev", "split_files/vae/flux2-vae.safetensors", "flux2-vae.safetensors"),
         "llm": ("unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
-        "defaults": {"steps": 4, "cfg_scale": 1.0, "sampling_method": "euler"},
+        "defaults": {"steps": 4, "cfg_scale": 1.0, "sampling_method": "euler", "scheduler": "", "strength": 0.65},
     },
     "flux1": {
         "vae": ("bullerwins/FLUX.1-schnell-GGUF", "ae.safetensors", "ae.safetensors"),
         "clip_l": ("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "clip_l.safetensors"),
         "t5xxl": ("city96/t5-v1_1-xxl-encoder-gguf", "t5-v1_1-xxl-encoder-Q4_K_M.gguf", "t5-v1_1-xxl-encoder-Q4_K_M.gguf"),
-        "defaults": {"steps": 20, "cfg_scale": 1.0, "sampling_method": "euler"},
+        "defaults": {"steps": 20, "cfg_scale": 1.0, "sampling_method": "euler", "scheduler": "", "strength": 0.65},
     },
     "qwen-image": {
         "vae": ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
         "llm": ("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"),
-        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
+        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler", "scheduler": "", "strength": 0.65},
     },
     "krea2": {
         "vae": ("Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
         "llm": ("unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
-        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
+        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler", "scheduler": "", "strength": 0.65},
     },
+}
+
+DEFAULT_SD_SETTINGS = {
+    "steps": 20,
+    "cfg_scale": 4.5,
+    "sampling_method": "euler",
+    "scheduler": "",
+    "strength": 0.65,
 }
 
 app = FastAPI(title="CPU LLM & Diffusion Cluster Lab")
@@ -241,12 +249,20 @@ def inspect_local_hardware() -> Dict[str, Any]:
             size_gb = round(p.stat().st_size / (1024 ** 3), 2)
             is_companion = rel.startswith("companions/") or "mmproj" in p.name.lower()
             is_diffusion = is_diffusion_name(rel)
+            family = detect_diffusion_family(rel) if (is_diffusion and not is_companion) else None
+            sd_defaults = (
+                COMPANION_RECIPES.get(family, {}).get("defaults", DEFAULT_SD_SETTINGS)
+                if (is_diffusion and not is_companion)
+                else None
+            )
             local_models.append({
                 "filename": rel,
                 "file": rel,
                 "size_gb": size_gb,
                 "is_companion": is_companion,
                 "engine": "sd" if (is_diffusion and not is_companion) else "llama",
+                "diffusion_family": family,
+                "sd_defaults": sd_defaults,
             })
 
     return {
@@ -263,6 +279,10 @@ def inspect_local_hardware() -> Dict[str, Any]:
         "recommended_threads": physical_cores,
         "recommended_quant": rec_quant,
         "suggested_flags": f"--threads {physical_cores} --ctx-size 32000 --batch-size 512",
+        "diffusion_presets": {
+            fam: recipe.get("defaults", DEFAULT_SD_SETTINGS)
+            for fam, recipe in COMPANION_RECIPES.items()
+        },
         "local_models": local_models,
     }
 
@@ -352,6 +372,7 @@ async def api_local_containers():
             "engine": labels.get("cpu_lab.engine", "sd" if c.name.startswith("sd-") else "llama"),
             "alias": labels.get("cpu_lab.alias", c.name),
             "model_file": labels.get("cpu_lab.model_file", ""),
+            "sd_config": labels.get("cpu_lab.sd_config", ""),
         })
     return out
 
@@ -442,9 +463,15 @@ class SpawnRequest(BaseModel):
     t5xxl_file: Optional[str] = None
     llm_file: Optional[str] = None
     steps: Optional[int] = None
-    strength: float = 0.65
+    strength: Optional[float] = 0.65
     cfg_scale: Optional[float] = None
     sampling_method: Optional[str] = None
+    scheduler: Optional[str] = None
+    seed: Optional[int] = None
+    vae_tiling: bool = True
+    offload_to_cpu: bool = False
+    clip_on_cpu: bool = False
+    vae_on_cpu: bool = False
     extra_flags: str = ""
     mmproj_file: Optional[str] = None
 
@@ -488,33 +515,46 @@ async def api_local_spawn(req: SpawnRequest):
         "cpu_lab.alias": alias,
         "cpu_lab.model_file": clean_rel,
     }
+    applied_config: Dict[str, Any] = {"threads": threads}
 
     if engine == "sd":
         family = detect_diffusion_family(clean_rel)
         companions = await asyncio.to_thread(ensure_diffusion_companions, family) if family else {}
 
-        vae_path = f"/models/{req.vae_file}" if req.vae_file else companions.get("vae")
-        clip_l_path = f"/models/{req.clip_l_file}" if req.clip_l_file else companions.get("clip_l")
-        t5_path = f"/models/{req.t5xxl_file}" if req.t5xxl_file else companions.get("t5xxl")
-        llm_path = f"/models/{req.llm_file}" if req.llm_file else companions.get("llm")
+        vae_path = f"/models/{resolve_model_rel(req.vae_file)}" if req.vae_file else companions.get("vae")
+        clip_l_path = f"/models/{resolve_model_rel(req.clip_l_file)}" if req.clip_l_file else companions.get("clip_l")
+        t5_path = f"/models/{resolve_model_rel(req.t5xxl_file)}" if req.t5xxl_file else companions.get("t5xxl")
+        llm_path = f"/models/{resolve_model_rel(req.llm_file)}" if req.llm_file else companions.get("llm")
 
-        defaults = COMPANION_RECIPES.get(family, {}).get("defaults", {}) if family else {}
-        steps = req.steps or defaults.get("steps")
+        defaults = COMPANION_RECIPES.get(family, {}).get("defaults", DEFAULT_SD_SETTINGS) if family else DEFAULT_SD_SETTINGS
+        steps = req.steps if (req.steps is not None and req.steps > 0) else defaults.get("steps", 20)
         effective_cfg = req.cfg_scale if req.cfg_scale is not None else defaults.get("cfg_scale", 1.0)
-        sampling_method = req.sampling_method or defaults.get("sampling_method", "euler")
-        raw_strength = req.strength if req.strength is not None else 0.65
+        sampling_method = (req.sampling_method or "").strip() or defaults.get("sampling_method", "euler")
+        scheduler = (req.scheduler or "").strip() or defaults.get("scheduler", "")
+        raw_strength = req.strength if req.strength is not None else defaults.get("strength", 0.65)
         clamped_strength = max(0.05, min(1.0, float(raw_strength)))
 
         cmd = [
             "--listen-ip", "0.0.0.0",
             "--listen-port", "8080",
             "--threads", str(threads),
-            "--vae-tiling",
             "--attn-type", "off,diffusion=flash",
             "--sampling-method", sampling_method,
             "--cfg-scale", str(effective_cfg),
             "--strength", f"{clamped_strength:.2f}",
         ]
+        if req.vae_tiling:
+            cmd.append("--vae-tiling")
+        if req.offload_to_cpu:
+            cmd.append("--offload-to-cpu")
+        if req.clip_on_cpu:
+            cmd.append("--clip-on-cpu")
+        if req.vae_on_cpu:
+            cmd.append("--vae-on-cpu")
+        if scheduler:
+            cmd.extend(["--scheduler", scheduler])
+        if req.seed is not None:
+            cmd.extend(["--seed", str(req.seed)])
         if family:
             cmd.extend(["--diffusion-model", f"/models/{clean_rel}"])
         else:
@@ -532,6 +572,20 @@ async def api_local_spawn(req: SpawnRequest):
         if req.extra_flags.strip():
             cmd.extend(shlex.split(req.extra_flags))
 
+        applied_config.update({
+            "family": family or "standard",
+            "steps": steps,
+            "strength": round(clamped_strength, 2),
+            "cfg_scale": effective_cfg,
+            "sampling_method": sampling_method,
+            "scheduler": scheduler or "default",
+            "seed": req.seed if req.seed is not None else -1,
+            "vae_tiling": req.vae_tiling,
+        })
+        labels["cpu_lab.sd_config"] = (
+            f"steps={steps}, strength={clamped_strength:.2f}, cfg={effective_cfg}, sampler={sampling_method}"
+            + (f", sched={scheduler}" if scheduler else "")
+        )
         image = SD_IMAGE
     else:
         cmd = [
@@ -550,6 +604,7 @@ async def api_local_spawn(req: SpawnRequest):
                 cmd.extend(["--mmproj", f"/models/{mm_rel}"])
         if req.extra_flags.strip():
             cmd.extend(shlex.split(req.extra_flags))
+        applied_config.update({"ctx_size": req.ctx_size, "batch_size": req.batch_size})
         image = LLAMA_IMAGE
 
     try:
@@ -574,6 +629,7 @@ async def api_local_spawn(req: SpawnRequest):
         "alias": alias,
         "port": port,
         "endpoint": f"http://{NODE_HOST_IP}:{port}",
+        "config": applied_config,
         "command": cmd,
     }
 
@@ -710,11 +766,12 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
         res = r.json()
 
     target_file = req.model_file or req.filename or ""
+    extra_args_json = json.dumps(res.get("config") or {})
     conn = get_db()
     conn.execute(
         """
-        INSERT INTO model_registry (alias, node_name, container_name, port, engine, modality, model_file, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO model_registry (alias, node_name, container_name, port, engine, modality, model_file, extra_args, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(alias) DO UPDATE SET
             node_name=excluded.node_name,
             container_name=excluded.container_name,
@@ -722,6 +779,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
             engine=excluded.engine,
             modality=excluded.modality,
             model_file=excluded.model_file,
+            extra_args=excluded.extra_args,
             created_at=excluded.created_at
         """,
         (
@@ -732,6 +790,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
             res["engine"],
             "image" if res["engine"] == "sd" else "chat",
             target_file,
+            extra_args_json,
             time.time(),
         ),
     )
