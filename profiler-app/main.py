@@ -15,7 +15,7 @@ import httpx
 import docker
 from docker.errors import NotFound, APIError
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from huggingface_hub import HfApi, hf_hub_download
@@ -79,7 +79,7 @@ COMPANION_RECIPES = {
         "vae": ("bullerwins/FLUX.1-schnell-GGUF", "ae.safetensors", "ae.safetensors"),
         "clip_l": ("comfyanonymous/flux_text_encoders", "clip_l.safetensors", "clip_l.safetensors"),
         "t5xxl": ("city96/t5-v1_1-xxl-encoder-gguf", "t5-v1_1-xxl-encoder-Q4_K_M.gguf", "t5-v1_1-xxl-encoder-Q4_K_M.gguf"),
-        "defaults": {"steps": 4, "cfg_scale": 1.0, "sampling_method": "euler"},
+        "defaults": {"steps": 20, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
     "qwen-image": {
         "vae": ("Comfy-Org/Qwen-Image_ComfyUI", "split_files/vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
@@ -87,12 +87,10 @@ COMPANION_RECIPES = {
         "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
     "krea2": {
-    "vae": ("Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
-    "llm": ("unsloth/Qwen3-VL-4B-Instruct-GGUF", "Qwen3-VL-4B-Instruct-Q8_0.gguf", "Qwen3-VL-4B-Instruct-Q8_0.gguf"),
-    "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
-        },
-
-
+        "vae": ("Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
+        "llm": ("unsloth/Qwen3-VL-4B-Instruct-GGUF", "Qwen3-VL-4B-Instruct-Q8_0.gguf", "Qwen3-VL-4B-Instruct-Q8_0.gguf"),
+        "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
+    },
 }
 
 app = FastAPI(title="CPU LLM & Diffusion Cluster Lab")
@@ -272,12 +270,11 @@ def inspect_local_hardware() -> Dict[str, Any]:
 # =============================================================================
 # DIFFUSION ARCHITECTURE DETECTION & COMPANION FETCHING
 # =============================================================================
-
 def detect_diffusion_family(name_hint: str) -> Optional[str]:
     low = name_hint.lower()
-    if re.search(r"krea[-_ ]?2", low):
-        return "krea2"
-    if "krea" in low:
+    if "lusty" in low:
+        return "flux1"
+    if re.search(r"krea[-_ ]?2", low) or "krea" in low:
         return "krea2"
     if "z-image" in low or "z_image" in low:
         return "z-image"
@@ -289,7 +286,9 @@ def detect_diffusion_family(name_hint: str) -> Optional[str]:
         return "qwen-image"
     return None
 
-DIFFUSION_KEYS = ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan", "krea")
+
+DIFFUSION_KEYS = ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan", "krea", "lusty")
+
 
 def is_diffusion_name(rel: str) -> bool:
     return Path(rel).suffix.lower() in (".safetensors", ".ckpt") or any(k in rel.lower() for k in DIFFUSION_KEYS)
@@ -414,7 +413,8 @@ def find_free_host_port(start: int = 8081, end: int = 8089) -> int:
             if s.connect_ex(("127.0.0.1", port)) != 0:
                 return port
     raise HTTPException(status_code=409, detail="No free ports in range 8081-8089")
-    
+
+
 def resolve_model_rel(rel: str) -> str:
     clean = rel.lstrip("/")
     if clean.startswith("models/"):
@@ -423,6 +423,7 @@ def resolve_model_rel(rel: str) -> str:
     if MODELS_DIR.resolve() not in p.parents:
         raise HTTPException(status_code=400, detail="Invalid model path")
     return clean
+
 
 class SpawnRequest(BaseModel):
     model_file: Optional[str] = None
@@ -440,6 +441,7 @@ class SpawnRequest(BaseModel):
     steps: Optional[int] = None
     strength: float = 0.65
     cfg_scale: Optional[float] = None
+    sampling_method: Optional[str] = None
     extra_flags: str = ""
     mmproj_file: Optional[str] = None
 
@@ -454,7 +456,7 @@ async def api_local_spawn(req: SpawnRequest):
         raise HTTPException(status_code=422, detail="model_file or filename is required")
 
     clean_rel = resolve_model_rel(target_file)
-    
+
     model_path = MODELS_DIR / clean_rel
     if not model_path.exists():
         raise HTTPException(status_code=404, detail=f"Model not found: {clean_rel}")
@@ -463,10 +465,7 @@ async def api_local_spawn(req: SpawnRequest):
     threads = req.threads or hw["recommended_threads"]
     port = req.port or find_free_host_port()
 
-    engine = "sd" if is_diffusion_name(clean_rel) else "llama"
-    if not engine:
-        is_diff = Path(clean_rel).suffix.lower() in (".safetensors", ".ckpt") or  any(k in clean_rel.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan","krea"))
-        engine = "sd" if is_diff else "llama"
+    engine = req.engine or ("sd" if is_diffusion_name(clean_rel) else "llama")
 
     safe_slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", Path(clean_rel).stem).strip("-")[:42]
     alias = req.alias or safe_slug
@@ -496,15 +495,22 @@ async def api_local_spawn(req: SpawnRequest):
         t5_path = f"/models/{req.t5xxl_file}" if req.t5xxl_file else companions.get("t5xxl")
         llm_path = f"/models/{req.llm_file}" if req.llm_file else companions.get("llm")
 
+        defaults = COMPANION_RECIPES.get(family, {}).get("defaults", {}) if family else {}
+        steps = req.steps or defaults.get("steps")
+        effective_cfg = req.cfg_scale if req.cfg_scale is not None else defaults.get("cfg_scale", 1.0)
+        sampling_method = req.sampling_method or defaults.get("sampling_method", "euler")
+        raw_strength = req.strength if req.strength is not None else 0.65
+        clamped_strength = max(0.05, min(1.0, float(raw_strength)))
+
         cmd = [
             "--listen-ip", "0.0.0.0",
             "--listen-port", "8080",
-            "--threads", str(req.threads),
-            "--diffusion-model", f"/models/{target_file}",
-            "--sampling-method", req.sampling_method,
+            "--threads", str(threads),
+            "--vae-tiling",
+            "--diffusion-fa",
+            "--sampling-method", sampling_method,
             "--cfg-scale", str(effective_cfg),
             "--strength", f"{clamped_strength:.2f}",
-            "--vae-tiling","--diffusion-fa",
         ]
         if family:
             cmd.extend(["--diffusion-model", f"/models/{clean_rel}"])
@@ -518,17 +524,11 @@ async def api_local_spawn(req: SpawnRequest):
             cmd.extend(["--t5xxl", t5_path])
         if llm_path:
             cmd.extend(["--llm", llm_path])
-            
-        defaults = COMPANION_RECIPES.get(family, {}).get("defaults", {}) if family else {}
-        steps = req.steps or defaults.get("steps")
-        cfg = req.cfg_scale if req.cfg_scale is not None else defaults.get("cfg_scale")
         if steps:
             cmd.extend(["--steps", str(steps)])
-        if cfg is not None:
-            cmd.extend(["--cfg-scale", str(cfg)])
-        if defaults.get("sampling_method"):
-            cmd.extend(["--sampling-method", defaults["sampling_method"]])
-            
+        if req.extra_flags.strip():
+            cmd.extend(shlex.split(req.extra_flags))
+
         image = SD_IMAGE
     else:
         cmd = [
@@ -762,6 +762,7 @@ async def api_node_container_action(node_name: str, container_name: str, action:
 # =============================================================================
 SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
 
+
 @app.get("/api/hf/inspect")
 async def api_hf_inspect(repo_id: str):
     info = await asyncio.to_thread(
@@ -804,6 +805,8 @@ async def api_hf_inspect(repo_id: str):
                     "est_ram_gb": need, "node_fit": fit})
     out.sort(key=lambda x: x["size_gb"])
     return {"repo_id": repo_id, "mmproj": mmproj, "groups": out}
+
+
 @app.get("/api/hf/search")
 async def api_hf_search(q: str = "", modality: str = "chat", limit: int = 25):
     api = HfApi(token=HF_TOKEN)
@@ -1093,18 +1096,20 @@ async def openai_images_generations(request: Request):
 
 @app.post("/v1/images/edits")
 async def proxy_image_edits(request: Request):
-    # Locate the active sd-server container across cluster nodes (ai-bob / ai-phill)
-    target_url = await resolve_active_sd_endpoint()  # e.g. "http://10.132.4.161:8081"
-    if not target_url:
+    sd_backends = [b for b in await discover_active_backends() if b["engine"] == "sd"]
+    if not sd_backends:
         raise HTTPException(
             status_code=503,
-            detail="No active sd-server container is running on any cluster node."
+            detail="No running sd-server container found. Spawn an image model on ai-bob or ai-phill first.",
         )
 
     form = await request.form()
+    requested_model = str(form.get("model") or "")
+    target = next((b for b in sd_backends if b["alias"] == requested_model), sd_backends[0])
+    upstream_url = f"{target['base_url']}/v1/images/edits"
+
     files = []
     data = {}
-
     for key, value in form.multi_items():
         if hasattr(value, "filename") and value.filename:
             file_bytes = await value.read()
@@ -1116,22 +1121,42 @@ async def proxy_image_edits(request: Request):
     if not files:
         raise HTTPException(status_code=400, detail="Missing 'image' file in multipart form.")
 
-    start_ts = time.time()
-    async with httpx.AsyncClient(timeout=86400.0) as client:
-        upstream = await client.post(
-            f"{target_url}/v1/images/edits",
-            data=data,
-            files=files,
-        )
+    data.setdefault("size", "512x512")
+    data.setdefault("response_format", "b64_json")
 
-    elapsed = round(time.time() - start_ts, 2)
-    # Optional: call your SQLite metrics logger here with elapsed time
+    run_id = str(uuid.uuid4())
+    t0 = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(timeout=None) as client:
+            upstream = await client.post(upstream_url, data=data, files=files)
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            conn = get_db()
+            conn.execute(
+                """
+                INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, ttft_ms, total_ms, status, error_detail)
+                VALUES (?, ?, ?, ?, 'image', ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    time.time(),
+                    target["node_name"],
+                    target["alias"],
+                    round(total_ms, 1),
+                    round(total_ms, 1),
+                    "ok" if upstream.status_code < 400 else "error",
+                    None if upstream.status_code < 400 else upstream.text[:400],
+                ),
+            )
+            conn.commit()
+            conn.close()
+            return Response(
+                content=upstream.content,
+                status_code=upstream.status_code,
+                media_type=upstream.headers.get("content-type", "application/json"),
+            )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"sd-server edit upstream error: {e}")
 
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        media_type=upstream.headers.get("content-type", "application/json"),
-    )
 
 @app.get("/api/telemetry")
 async def api_telemetry(limit: int = 50):
