@@ -87,13 +87,12 @@ COMPANION_RECIPES = {
         "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
     "krea2": {
-    "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", "wan_2.1_vae.safetensors",
-        "Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
-    "llm": ("Qwen/Qwen3-VL-4B-Instruct-GGUF", "Qwen3VL-4B-Instruct-Q4_K_M.gguf", "Qwen3-VL-4B-Instruct-Q4_K_M.gguf",
-        "Comfy-Org/Krea-2", "text_encoders/qwen3vl_4b_fp8_scaled.safetensors", "qwen3vl_4b_fp8_scaled.safetensors"),
+    "vae": ("Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
+    "llm": ("unsloth/Qwen3-VL-4B-Instruct-GGUF", "Qwen3-VL-4B-Instruct-Q8_0.gguf", "Qwen3-VL-4B-Instruct-Q8_0.gguf"),
     "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
+        },
 
-    },
+
 }
 
 app = FastAPI(title="CPU LLM & Diffusion Cluster Lab")
@@ -243,7 +242,7 @@ def inspect_local_hardware() -> Dict[str, Any]:
             rel = str(p.relative_to(MODELS_DIR))
             size_gb = round(p.stat().st_size / (1024 ** 3), 2)
             is_companion = rel.startswith("companions/") or "mmproj" in p.name.lower()
-            is_diffusion = p.suffix.lower() in (".safetensors", ".ckpt") or any(k in p.name.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan", "krea"))
+            is_diffusion = is_diffusion_name(rel)
             local_models.append({
                 "filename": rel,
                 "file": rel,
@@ -273,6 +272,7 @@ def inspect_local_hardware() -> Dict[str, Any]:
 # =============================================================================
 # DIFFUSION ARCHITECTURE DETECTION & COMPANION FETCHING
 # =============================================================================
+
 def detect_diffusion_family(name_hint: str) -> Optional[str]:
     low = name_hint.lower()
     if re.search(r"krea[-_ ]?2", low):
@@ -288,6 +288,11 @@ def detect_diffusion_family(name_hint: str) -> Optional[str]:
     if "qwen-image" in low or "qwen_image" in low:
         return "qwen-image"
     return None
+
+DIFFUSION_KEYS = ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan", "krea")
+
+def is_diffusion_name(rel: str) -> bool:
+    return Path(rel).suffix.lower() in (".safetensors", ".ckpt") or any(k in rel.lower() for k in DIFFUSION_KEYS)
 
 
 def ensure_diffusion_companions(family: str) -> Dict[str, str]:
@@ -457,9 +462,9 @@ async def api_local_spawn(req: SpawnRequest):
     threads = req.threads or hw["recommended_threads"]
     port = req.port or find_free_host_port()
 
-    engine = req.engine
+    engine = "sd" if is_diffusion_name(clean_rel) else "llama"
     if not engine:
-        is_diff = Path(clean_rel).suffix.lower() in (".safetensors", ".ckpt") or  any(k in clean_rel.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan"))
+        is_diff = Path(clean_rel).suffix.lower() in (".safetensors", ".ckpt") or  any(k in clean_rel.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan","krea"))
         engine = "sd" if is_diff else "llama"
 
     safe_slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", Path(clean_rel).stem).strip("-")[:42]
