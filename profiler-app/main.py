@@ -438,6 +438,7 @@ class SpawnRequest(BaseModel):
     t5xxl_file: Optional[str] = None
     llm_file: Optional[str] = None
     steps: Optional[int] = None
+    strength: float = 0.65
     cfg_scale: Optional[float] = None
     extra_flags: str = ""
     mmproj_file: Optional[str] = None
@@ -498,8 +499,12 @@ async def api_local_spawn(req: SpawnRequest):
         cmd = [
             "--listen-ip", "0.0.0.0",
             "--listen-port", "8080",
-            "--threads", str(threads),
-            "--vae-tiling","--diffusion-fa"
+            "--threads", str(req.threads),
+            "--diffusion-model", f"/models/{target_file}",
+            "--sampling-method", req.sampling_method,
+            "--cfg-scale", str(effective_cfg),
+            "--strength", f"{clamped_strength:.2f}",
+            "--vae-tiling","--diffusion-fa",
         ]
         if family:
             cmd.extend(["--diffusion-model", f"/models/{clean_rel}"])
@@ -1087,22 +1092,46 @@ async def openai_images_generations(request: Request):
 
 
 @app.post("/v1/images/edits")
-async def openai_images_edits(request: Request):
-    sd_backends = [b for b in await discover_active_backends() if b["engine"] == "sd"]
-    if not sd_backends:
-        raise HTTPException(status_code=503, detail="No running sd-server container found on cluster.")
+async def proxy_image_edits(request: Request):
+    # Locate the active sd-server container across cluster nodes (ai-bob / ai-phill)
+    target_url = await resolve_active_sd_endpoint()  # e.g. "http://10.132.4.161:8081"
+    if not target_url:
+        raise HTTPException(
+            status_code=503,
+            detail="No active sd-server container is running on any cluster node."
+        )
 
-    target = sd_backends[0]
-    upstream_url = f"{target['base_url']}/v1/images/edits"
-    raw_body = await request.body()
-    headers = {
-        k: v for k, v in request.headers.items()
-        if k.lower() in ("content-type", "accept")
-    }
-    async with httpx.AsyncClient(timeout=None) as client:
-        r = await client.post(upstream_url, content=raw_body, headers=headers)
-        return JSONResponse(status_code=r.status_code, content=r.json())
+    form = await request.form()
+    files = []
+    data = {}
 
+    for key, value in form.multi_items():
+        if hasattr(value, "filename") and value.filename:
+            file_bytes = await value.read()
+            content_type = value.content_type or "image/png"
+            files.append((key, (value.filename, file_bytes, content_type)))
+        else:
+            data[key] = str(value)
+
+    if not files:
+        raise HTTPException(status_code=400, detail="Missing 'image' file in multipart form.")
+
+    start_ts = time.time()
+    async with httpx.AsyncClient(timeout=86400.0) as client:
+        upstream = await client.post(
+            f"{target_url}/v1/images/edits",
+            data=data,
+            files=files,
+        )
+
+    elapsed = round(time.time() - start_ts, 2)
+    # Optional: call your SQLite metrics logger here with elapsed time
+
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        media_type=upstream.headers.get("content-type", "application/json"),
+    )
 
 @app.get("/api/telemetry")
 async def api_telemetry(limit: int = 50):
