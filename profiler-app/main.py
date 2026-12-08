@@ -88,7 +88,7 @@ COMPANION_RECIPES = {
     },
     "krea2": {
         "vae": ("Comfy-Org/Krea-2", "vae/qwen_image_vae.safetensors", "qwen_image_vae.safetensors"),
-        "llm": ("unsloth/Qwen3-VL-4B-Instruct-GGUF", "Qwen3-VL-4B-Instruct-Q8_0.gguf", "Qwen3-VL-4B-Instruct-Q8_0.gguf"),
+        "llm": ("unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
         "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
 }
