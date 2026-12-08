@@ -243,7 +243,7 @@ def inspect_local_hardware() -> Dict[str, Any]:
             rel = str(p.relative_to(MODELS_DIR))
             size_gb = round(p.stat().st_size / (1024 ** 3), 2)
             is_companion = rel.startswith("companions/") or "mmproj" in p.name.lower()
-            is_diffusion = p.suffix.lower() in (".safetensors", ".ckpt") or any(k in p.name.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan"))
+            is_diffusion = p.suffix.lower() in (".safetensors", ".ckpt") or any(k in p.name.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan", "krea"))
             local_models.append({
                 "filename": rel,
                 "file": rel,
@@ -276,6 +276,8 @@ def inspect_local_hardware() -> Dict[str, Any]:
 def detect_diffusion_family(name_hint: str) -> Optional[str]:
     low = name_hint.lower()
     if re.search(r"krea[-_ ]?2", low):
+        return "krea2"
+    if "krea" in low:
         return "krea2"
     if "z-image" in low or "z_image" in low:
         return "z-image"
@@ -492,7 +494,6 @@ async def api_local_spawn(req: SpawnRequest):
             "--listen-ip", "0.0.0.0",
             "--listen-port", "8080",
             "--threads", str(threads),
-            "--diffusion-model", f"/models/{clean_rel}",
             "--vae-tiling","--diffusion-fa"
         ]
         if family:
