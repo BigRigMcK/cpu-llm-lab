@@ -17,7 +17,7 @@ from docker.errors import NotFound, APIError
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, AliasChoices
 from huggingface_hub import HfApi, hf_hub_download
 
 # =============================================================================
@@ -262,7 +262,7 @@ def inspect_local_hardware() -> Dict[str, Any]:
         "avail_ram_gb": avail_ram_gb,
         "recommended_threads": physical_cores,
         "recommended_quant": rec_quant,
-        "suggested_flags": f"--threads {physical_cores} --ctx-size 4096 --batch-size 512",
+        "suggested_flags": f"--threads {physical_cores} --ctx-size 32000 --batch-size 512",
         "local_models": local_models,
     }
 
@@ -432,7 +432,10 @@ class SpawnRequest(BaseModel):
     engine: Optional[str] = None
     port: Optional[int] = None
     threads: Optional[int] = None
-    ctx_size: int = 4096
+    ctx_size: Optional[int] = Field(
+        default=32000,
+        validation_alias=AliasChoices("ctx_size", "context_size", "n_ctx", "ctx"),
+    )
     batch_size: int = 512
     vae_file: Optional[str] = None
     clip_l_file: Optional[str] = None
