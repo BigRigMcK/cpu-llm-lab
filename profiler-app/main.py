@@ -8,6 +8,7 @@ import socket
 import asyncio
 import sqlite3
 import platform
+import base64
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -1190,23 +1191,62 @@ async def proxy_image_edits(request: Request):
             detail="No running sd-server container found. Spawn an image model on ai-bob or ai-phill first.",
         )
 
-    form = await request.form()
-    requested_model = str(form.get("model") or "")
-    target = next((b for b in sd_backends if b["alias"] == requested_model), sd_backends[0])
-    upstream_url = f"{target['base_url']}/v1/images/edits"
-
+    content_type_hdr = request.headers.get("content-type", "")
     files = []
     data = {}
-    for key, value in form.multi_items():
-        if hasattr(value, "filename") and value.filename:
-            file_bytes = await value.read()
-            content_type = value.content_type or "image/png"
-            files.append((key, (value.filename, file_bytes, content_type)))
-        else:
-            data[key] = str(value)
+
+    if "application/json" in content_type_hdr:
+        payload = await request.json()
+        requested_model = str(payload.get("model") or "")
+        for k in ("prompt", "size", "response_format", "steps", "strength", "cfg_scale", "sampling_method", "scheduler", "seed", "n"):
+            if payload.get(k) is not None:
+                data[k] = str(payload[k])
+
+        raw_urls = payload.get("image_urls") or ([payload["image"]] if payload.get("image") else [])
+        if isinstance(raw_urls, str):
+            raw_urls = [raw_urls]
+
+        async with httpx.AsyncClient(timeout=60.0) as fetch_client:
+            for idx, raw_url in enumerate(raw_urls):
+                clean_ref = re.sub(r"^https?://example\.com/", "", str(raw_url).strip())
+                if not clean_ref:
+                    continue
+                if clean_ref.startswith("data:image/"):
+                    header, b64_data = clean_ref.split(",", 1)
+                    mime = header.split(";")[0].replace("data:", "") or "image/png"
+                    files.append(("image", (f"input_{idx}.png", base64.b64decode(b64_data), mime)))
+                elif clean_ref.startswith(("http://", "https://")):
+                    r = await fetch_client.get(clean_ref)
+                    if r.status_code >= 400:
+                        raise HTTPException(status_code=400, detail=f"Failed to fetch image URL: {clean_ref}")
+                    files.append(("image", (f"input_{idx}.png", r.content, r.headers.get("content-type", "image/png"))))
+                else:
+                    # Bare Open-WebUI file UUID: match local upload on disk if mounted, or fetch via Open-WebUI API
+                    upload_matches = list(Path("/data/open-webui/uploads").glob(f"{clean_ref}*")) if Path("/data/open-webui/uploads").exists() else []
+                    if upload_matches:
+                        files.append(("image", (upload_matches[0].name, upload_matches[0].read_bytes(), "image/png")))
+                    else:
+                        owui_url = f"http://{NODE_HOST_IP}:3000/api/v1/files/{clean_ref}/content"
+                        r = await fetch_client.get(owui_url)
+                        if r.status_code >= 400:
+                            raise HTTPException(status_code=400, detail=f"Error loading image ID '{clean_ref}' (HTTP {r.status_code})")
+                        files.append(("image", (f"{clean_ref}.png", r.content, r.headers.get("content-type", "image/png"))))
+    else:
+        form = await request.form()
+        requested_model = str(form.get("model") or "")
+        for key, value in form.multi_items():
+            if hasattr(value, "filename") and value.filename:
+                file_bytes = await value.read()
+                content_type = value.content_type or "image/png"
+                files.append((key, (value.filename, file_bytes, content_type)))
+            else:
+                data[key] = str(value)
 
     if not files:
-        raise HTTPException(status_code=400, detail="Missing 'image' file in multipart form.")
+        raise HTTPException(status_code=400, detail="Missing 'image' file or valid 'image_urls'.")
+
+    target = next((b for b in sd_backends if b["alias"] == requested_model), sd_backends[0])
+    upstream_url = f"{target['base_url']}/v1/images/edits"
 
     saved_cfg = get_registered_extra_args(target["alias"])
     data.setdefault("size", "512x512")
@@ -1247,7 +1287,6 @@ async def proxy_image_edits(request: Request):
             )
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"sd-server edit upstream error: {e}")
-
 
 @app.get("/api/telemetry")
 async def api_telemetry(limit: int = 50):
