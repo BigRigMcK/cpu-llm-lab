@@ -1,6 +1,8 @@
 # docker-compose.gpu-nvidia.yml
 #
 # Nvidia GPU variant of docker-compose.yml (GTX 1070 = Pascal sm_61, Quadro M4000 = Maxwell sm_52).
+# The profiler UI lets you choose CPU only / Auto / GPU (and which GPUs) for every launch,
+# so both the CPU and the CUDA images are configured below.
 #
 # Prereqs on every GPU node:
 #   1. Nvidia driver installed            -> `nvidia-smi` works on the host
@@ -9,26 +11,32 @@
 #   3. Test: docker run --rm --gpus all nvidia/cuda:12.4.1-base-ubuntu22.04 nvidia-smi
 #
 # Usage:
-#   Build the CUDA stable-diffusion.cpp image once per node:
+#   Build the stable-diffusion.cpp images once per node (CUDA for GPU launches, CPU for CPU launches):
 #     docker compose -f docker-compose.gpu-nvidia.yml --profile build build
 #   Central node:
 #     docker compose -f docker-compose.gpu-nvidia.yml --profile central up -d --build
 #   Worker node:
 #     docker compose -f docker-compose.gpu-nvidia.yml --profile worker up -d --build
 #
+# Verify GPU detection inside the profiler:
+#     docker exec profiler-hub nvidia-smi        (central)
+#     docker exec llama-worker-agent nvidia-smi  (worker)
+#
 # Optional .env additions:
-#   GPU_DEVICE_IDS=0,1     # which GPUs spawned model containers may use (blank = all)
-#   N_GPU_LAYERS=99        # layers offloaded to GPU (99 = everything that fits)
+#   GPU_ENABLED=auto       # auto (detect) | true | false (force CPU-only, hide GPUs from the UI)
+#   N_GPU_LAYERS=99        # default layers offloaded to GPU (99 = everything that fits)
 
 x-gpu-env: &gpu-env
-  GPU_ENABLED: "true"
-  GPU_DEVICE_IDS: ${GPU_DEVICE_IDS:-}
+  GPU_ENABLED: ${GPU_ENABLED:-auto}
   N_GPU_LAYERS: ${N_GPU_LAYERS:-99}
-  # CUDA 12.x images: Maxwell/Pascal are supported. CUDA 13 dropped them, so pin if :server-cuda ever moves to 13.
-  LLAMA_IMAGE: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
-  SD_IMAGE: ${SD_IMAGE:-cpu-llm-lab-sd-server-cuda:latest}
+  # Images used per launch, depending on the Compute choice in the UI.
+  # CUDA 12.x images support Maxwell/Pascal. CUDA 13 dropped them, so pin if :server-cuda ever moves to 13.
+  LLAMA_IMAGE: ${LLAMA_IMAGE:-ghcr.io/ggml-org/llama.cpp:server}
+  LLAMA_GPU_IMAGE: ${LLAMA_GPU_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-cuda}
+  SD_IMAGE: ${SD_IMAGE:-cpu-llm-lab-sd-server:latest}
+  SD_GPU_IMAGE: ${SD_GPU_IMAGE:-cpu-llm-lab-sd-server-cuda:latest}
 
-# Gives the profiler container nvidia-smi so it can report GPUs/VRAM (utility capability only, no compute needed).
+# Gives the profiler container nvidia-smi so it can detect GPUs/VRAM (utility capability only, no compute needed).
 x-gpu-utility: &gpu-utility
   resources:
     reservations:
@@ -53,7 +61,7 @@ services:
       - ENABLE_OLLAMA_API=false
       - AIOHTTP_CLIENT_TIMEOUT=${AIOHTTP_CLIENT_TIMEOUT}
       - AIOHTTP_CLIENT_TIMEOUT_MODEL_LIST=30
-      - WEBUI_NAME=CPU LLM Cluster Lab (GPU)
+      - WEBUI_NAME=LLM Cluster Lab (CPU + GPU)
       - ENABLE_RAG_WEB_SEARCH=True
       - RAG_WEB_SEARCH_ENGINE=searxng
       - SEARXNG_QUERY_URL=http://searxng:8888/search?q=<query>
@@ -127,10 +135,19 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     deploy: *gpu-utility
 
-  # Build-only helper: produces the CUDA stable-diffusion.cpp image that main.py spawns for image models.
+  # Build-only helper: CUDA stable-diffusion.cpp image, spawned for image models when Compute = GPU.
+  # NOTE: this expects ./sd-cpp/Dockerfile.cuda (move it there from profiler-app/ if it is not already).
   sd-server-cuda:
     build:
       context: ./sd-cpp
       dockerfile: Dockerfile.cuda
     image: cpu-llm-lab-sd-server-cuda:latest
+    profiles: ["build"]
+
+  # Build-only helper: CPU stable-diffusion.cpp image, spawned for image models when Compute = CPU.
+  sd-server-cpu:
+    build:
+      context: ./sd-cpp
+      dockerfile: Dockerfile
+    image: cpu-llm-lab-sd-server:latest
     profiles: ["build"]

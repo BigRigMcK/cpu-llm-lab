@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CPU LLM Cluster Lab</title>
+  <title>LLM Cluster Lab (CPU + GPU)</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
     h1, h2, h3 { color: #38bdf8; margin-top: 0; }
@@ -19,11 +19,14 @@
     .ok { background: #065f46; color: #6ee7b7; }
     .err { background: #7f1d1d; color: #fca5a5; }
     .warn { background: #78350f; color: #fde68a; }
+    .gpu { background: #14532d; color: #86efac; }
+    .cpu { background: #1e3a8a; color: #bfdbfe; }
     table { width: 100%; border-collapse: collapse; margin-top: 12px; background: #1e293b; }
     th, td { border: 1px solid #334155; padding: 8px 10px; text-align: left; font-size: 13px; vertical-align: top; }
     th { background: #0f172a; color: #38bdf8; }
     input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
     input { cursor: text; }
+    input[type=checkbox] { padding: 0; }
     button:disabled { opacity: .5; cursor: wait; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: white; font-weight: 600; }
     button.danger { background: #991b1b; border-color: #ef4444; color: white; }
@@ -33,10 +36,11 @@
     #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 420px; }
     .toast { background: #1e293b; border: 1px solid #38bdf8; border-radius: 6px; padding: 10px 14px; font-size: 13px; }
     .toast.error { border-color: #ef4444; }
+    .gpu-pick-label { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; color: #cbd5e1; }
   </style>
 </head>
 <body>
-  <h1>CPU LLM Cluster Lab</h1>
+  <h1>LLM Cluster Lab <span class="muted">CPU + GPU</span></h1>
   <div class="tabs">
     <button class="tab-btn active" data-tab="cluster">1. Cluster &amp; Servers</button>
     <button class="tab-btn" data-tab="hf">2. Hugging Face GGUF Researcher</button>
@@ -51,7 +55,7 @@
 
     <div class="card">
       <h3>Register Node</h3>
-      <div class="muted">Workers are no longer seeded automatically. Add each worker agent here once.</div>
+      <div class="muted">Workers are not seeded automatically. Add each worker agent here once.</div>
       <div class="row-form">
         <input id="reg-name" placeholder="name (e.g. ai-phill)" size="18" />
         <input id="reg-ip" placeholder="host IP" size="16" />
@@ -70,6 +74,16 @@
         <input id="launch-alias" placeholder="Model alias" size="26" />
       </div>
       <div class="row-form">
+        <label class="muted" for="launch-compute">Compute</label>
+        <select id="launch-compute" title="Run on CPU only, or on detected Nvidia GPU(s)">
+          <option value="auto">Auto (GPU if detected)</option>
+          <option value="cpu">CPU only</option>
+          <option value="gpu">GPU</option>
+        </select>
+        <span id="launch-gpus" class="muted"></span>
+        <input id="launch-ngl" type="number" placeholder="GPU layers (blank = all)" style="width:170px" title="llama.cpp -ngl. Lower this to partially offload models larger than VRAM." />
+      </div>
+      <div class="row-form">
         <input id="launch-port" type="number" placeholder="Port (auto)" style="width:110px" />
         <input id="launch-threads" type="number" placeholder="Threads (auto)" style="width:120px" />
         <input id="launch-ctx" type="number" value="4096" style="width:100px" title="Context size" />
@@ -80,7 +94,7 @@
 
     <h2>Running Servers (exposed to Open WebUI)</h2>
     <table>
-      <thead><tr><th>Node</th><th>Alias</th><th>Engine</th><th>Endpoint</th><th>Status</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Node</th><th>Alias</th><th>Engine</th><th>Compute</th><th>Endpoint</th><th>Status</th><th>Actions</th></tr></thead>
       <tbody id="servers-body"></tbody>
     </table>
     <div id="logs-wrap" style="display:none">
@@ -111,7 +125,7 @@
   <div id="tab-rec" class="panel">
     <div class="card">
       <h2 style="margin:0">Recommended GGUF Models</h2>
-      <p id="rec-summary" class="muted">Pick a node and type to score live Hugging Face GGUFs against its RAM and SIMD flags.</p>
+      <p id="rec-summary" class="muted">Pick a node, type and compute mode to score live Hugging Face GGUFs against its RAM/SIMD (CPU) or VRAM (GPU).</p>
       <div class="row-form">
         <label class="muted" for="rec-node">Node</label><select id="rec-node"></select>
         <label class="muted" for="rec-modality">Type</label>
@@ -120,17 +134,23 @@
           <option value="image">Image generation</option>
           <option value="video">Video</option>
         </select>
+        <label class="muted" for="rec-compute">Compute</label>
+        <select id="rec-compute">
+          <option value="auto">Auto (GPU if detected)</option>
+          <option value="cpu">CPU only</option>
+          <option value="gpu">GPU</option>
+        </select>
         <label class="muted" for="rec-sort">Sort</label>
         <select id="rec-sort">
           <option value="compat">Compatibility</option>
-          <option value="ram">Smallest RAM</option>
+          <option value="ram">Smallest memory</option>
           <option value="speed">Smallest file</option>
         </select>
         <button class="primary" data-act="rec-load">Refresh Fit</button>
       </div>
     </div>
     <table>
-      <thead><tr><th>#</th><th>Model</th><th>Pipeline</th><th>Size / Est. RAM</th><th>Est. speed</th><th>Compat</th><th>Actions</th></tr></thead>
+      <thead><tr><th>#</th><th>Model</th><th>Pipeline</th><th>Size / Est. memory</th><th>Est. speed</th><th>Compat</th><th>Actions</th></tr></thead>
       <tbody id="rec-body"><tr><td colspan="7">Nothing loaded yet.</td></tr></tbody>
     </table>
   </div>
@@ -140,7 +160,7 @@
     <h2>Telemetry</h2>
     <button class="primary" data-act="tele-load">Refresh</button>
     <table>
-      <thead><tr><th>Time</th><th>Node</th><th>Model</th><th>Type</th><th>Prompt tok</th><th>Gen tok</th><th>TTFT (s)</th><th>Total (s)</th><th>Gen t/s</th><th>Status</th></tr></thead>
+      <thead><tr><th>Time</th><th>Node</th><th>Model</th><th>Type</th><th>Compute</th><th>Prompt tok</th><th>Gen tok</th><th>TTFT (s)</th><th>Total (s)</th><th>Gen t/s</th><th>Status</th></tr></thead>
       <tbody id="tele-body"></tbody>
     </table>
   </div>
@@ -206,12 +226,17 @@
   // ---------------- Cluster ----------------
   const nodeByName = name => nodes.find(n => n.name === name);
   const hwOf = n => (n && n.hardware) || {};
+  const gpusOf = n => hwOf(n).gpus || [];
 
   function renderNodes() {
     $('nodes-grid').innerHTML = nodes.map(n => {
       const hw = hwOf(n);
+      const gpus = hw.gpus || [];
       const models = (hw.local_models || []).filter(m => !m.is_companion);
       const files = models.map(m => `${esc(m.filename)} (${m.size_gb}GB)`).join('<br>') || 'None in ./models';
+      const gpuHtml = gpus.length
+        ? gpus.map(g => `<span class="badge gpu">GPU${esc(g.index)}</span> ${esc(g.name)} - ${esc(g.vram_free_gb)}/${esc(g.vram_total_gb)} GB VRAM free (cc ${esc(g.compute_cap)}, driver ${esc(g.driver)})`).join('<br>')
+        : 'None detected (CPU only)';
       return `
         <div class="card">
           <h3>${esc(n.name)} <span class="badge ${n.online ? 'ok' : 'err'}">${esc((n.status || (n.online ? 'online' : 'offline')).toUpperCase())}</span></h3>
@@ -221,11 +246,18 @@
           <div><b>Cores / NUMA:</b> ${esc(hw.physical_cores ?? '?')} physical / ${esc(hw.numa_nodes ?? '?')} NUMA</div>
           <div><b>SIMD:</b> ${esc((hw.simd_flags || []).join(', ') || 'None')}</div>
           <div><b>RAM:</b> ${esc(hw.avail_ram_gb ?? 0)} GB free / ${esc(hw.total_ram_gb ?? 0)} GB total</div>
+          <div><b>GPU:</b><div style="margin-left:8px">${gpuHtml}</div></div>
           <div><b>Rec quant:</b> ${esc(hw.recommended_quant || 'N/A')}</div>
           <div class="muted" style="margin-top:6px"><b>Local models:</b><br>${files}</div>` :
           `<div class="muted">${esc(n.error || 'Agent unreachable')}</div>`}
         </div>`;
     }).join('');
+  }
+
+  function computeBadge(c) {
+    const isGpu = c.compute === 'gpu';
+    const label = isGpu ? `GPU${c.gpus ? ' [' + c.gpus + ']' : ''}` : 'CPU';
+    return `<span class="badge ${isGpu ? 'gpu' : 'cpu'}">${esc(label)}</span>`;
   }
 
   function renderServers() {
@@ -239,6 +271,7 @@
           <td>${esc(n.name)}</td>
           <td><b>${esc(c.alias)}</b><div class="muted">${esc(c.model_file || '')}</div></td>
           <td>${esc(c.engine)}</td>
+          <td>${computeBadge(c)}</td>
           <td>${esc(url)}</td>
           <td><span class="badge ${running ? 'ok' : 'err'}">${esc(c.status)}</span></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
@@ -250,18 +283,22 @@
             <button class="danger" data-act="ct" data-op="remove" ${attrs}>Remove</button>
           </td>
         </tr>`;
-    }).join('') || '<tr><td colspan="6">No servers running.</td></tr>';
+    }).join('') || '<tr><td colspan="7">No servers running.</td></tr>';
   }
 
   function updateNodeSelects() {
-    const items = nodes.map(n => [n.name, `${n.name} (${n.host_ip})${n.online ? '' : ' - offline'}`]);
+    const items = nodes.map(n => {
+      const g = gpusOf(n).length;
+      return [n.name, `${n.name} (${n.host_ip})${g ? ` [${g} GPU]` : ''}${n.online ? '' : ' - offline'}`];
+    });
     setOptions($('launch-node'), items);
     setOptions($('rec-node'), items);
     updateLaunchFiles();
   }
 
   function updateLaunchFiles() {
-    const hw = hwOf(nodeByName($('launch-node').value));
+    const node = nodeByName($('launch-node').value);
+    const hw = hwOf(node);
     const all = hw.local_models || [];
     const models = all.filter(m => {
       if (m.is_companion) return false;
@@ -274,7 +311,23 @@
     const projectors = all.filter(m => m.filename.toLowerCase().includes('mmproj'));
     setOptions($('launch-mmproj'),
       [['', 'No projector']].concat(projectors.map(m => [m.filename, m.filename])), false);
+    updateGpuPickers();
     syncAlias();
+  }
+
+  function updateGpuPickers() {
+    const gpus = gpusOf(nodeByName($('launch-node').value));
+    const sel = $('launch-compute');
+    const gpuOpt = [...sel.options].find(o => o.value === 'gpu');
+    if (gpuOpt) gpuOpt.disabled = gpus.length === 0;
+    if (!gpus.length && sel.value === 'gpu') sel.value = 'auto';
+    const showPick = gpus.length && sel.value !== 'cpu';
+    $('launch-gpus').innerHTML = gpus.length
+      ? (showPick
+          ? gpus.map(g => `<label class="gpu-pick-label"><input type="checkbox" class="gpu-pick" value="${esc(g.index)}" checked> GPU${esc(g.index)} ${esc(g.name)} (${esc(g.vram_free_gb)}/${esc(g.vram_total_gb)} GB)</label>`).join(' ')
+          : `${gpus.length} GPU(s) detected, not used in CPU mode`)
+      : 'No GPU detected on this node - CPU only';
+    $('launch-ngl').style.display = (gpus.length && sel.value !== 'cpu') ? '' : 'none';
   }
 
   function syncAlias() {
@@ -311,6 +364,12 @@
     const node = $('launch-node').value;
     const model_file = $('launch-file').value;
     if (!node || !model_file) { toast('Pick a node and a model first', true); return; }
+    const compute = $('launch-compute').value;
+    const picked = [...document.querySelectorAll('.gpu-pick:checked')].map(x => parseInt(x.value));
+    if (compute === 'gpu' && gpusOf(nodeByName(node)).length && !picked.length) {
+      toast('Select at least one GPU, or switch Compute to CPU only', true);
+      return;
+    }
     btn.disabled = true;
     try {
       const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, {
@@ -321,8 +380,12 @@
         ctx_size: parseInt($('launch-ctx').value) || 4096,
         extra_flags: $('launch-flags').value.trim(),
         mmproj_file: $('launch-mmproj').value || null,
+        compute,
+        gpu_ids: compute === 'cpu' || !picked.length ? null : picked,
+        n_gpu_layers: $('launch-ngl').value === '' ? null : parseInt($('launch-ngl').value),
       });
-      toast(`Started ${res.alias} on ${node}:${res.port}`);
+      const where = res.compute === 'gpu' ? `GPU ${(res.gpus || []).join(',')}` : 'CPU';
+      toast(`Started ${res.alias} on ${node}:${res.port} (${where})`);
       await refreshCluster();
     } catch (e) { toast('Launch failed: ' + e.message, true, 12000); }
     btn.disabled = false;
@@ -369,13 +432,13 @@
       const btns = nodes.map(n =>
         `<button class="primary" data-act="hf-dl" data-node="${esc(n.name)}" data-group="${gi}">Download to ${esc(n.name)}</button>`
       ).join(' ');
-      const label = g.files.length > 1 ? `${g.name} <span class="badge warn">${g.files.length} shards</span>` : g.name;
+      const label = g.files.length > 1 ? `${esc(g.name)} <span class="badge warn">${g.files.length} shards</span>` : esc(g.name);
       return `<tr><td>${label}</td><td>${g.size_gb} GB</td><td>${fits}</td><td>${btns}</td></tr>`;
     }).join('');
     const mm = lastInspect.mmproj.length
       ? `<div class="muted" style="margin-top:6px">Projector files in repo (downloaded automatically for chat models): ${lastInspect.mmproj.map(esc).join(', ')}</div>` : '';
     $('hf-inspect').innerHTML = `
-      <table><thead><tr><th>File</th><th>Total size</th><th>Cluster fit</th><th>Download</th></tr></thead>
+      <table><thead><tr><th>File</th><th>Total size</th><th>Cluster fit (CPU RAM | GPU VRAM)</th><th>Download</th></tr></thead>
       <tbody>${rows}</tbody></table>${mm}`;
   }
 
@@ -400,18 +463,22 @@
     if (!node) return;
     const modality = $('rec-modality').value;
     const sort = $('rec-sort').value;
+    const compute = $('rec-compute').value;
     $('rec-body').innerHTML = `<tr><td colspan="7">Querying Hugging Face and scoring ${esc(modality)} models for ${esc(node)}...</td></tr>`;
     try {
-      lastRecs = await api(`/api/nodes/${encodeURIComponent(node)}/recommendations?modality=${modality}&sort_by=${sort}`);
+      lastRecs = await api(`/api/nodes/${encodeURIComponent(node)}/recommendations?modality=${modality}&sort_by=${sort}&compute=${compute}`);
     } catch (e) {
       $('rec-body').innerHTML = `<tr><td colspan="7" style="color:#fca5a5">${esc(e.message)}</td></tr>`;
       return;
     }
     const hw = hwOf(nodeByName(node));
-    $('rec-summary').textContent =
-      `${node} [${modality}]: ${hw.avail_ram_gb ?? '?'} GB free RAM | SIMD: ${(hw.simd_flags || []).join(', ') || 'none'}`;
+    const gpus = hw.gpus || [];
+    const mode = lastRecs.length ? lastRecs[0].compute : (compute === 'cpu' || !gpus.length ? 'cpu' : 'gpu');
+    $('rec-summary').textContent = mode === 'gpu'
+      ? `${node} [${modality}, GPU]: ${gpus.map(g => `${g.name} ${g.vram_free_gb}GB VRAM free`).join(' + ')}`
+      : `${node} [${modality}, CPU]: ${hw.avail_ram_gb ?? '?'} GB free RAM | SIMD: ${(hw.simd_flags || []).join(', ') || 'none'}`;
     if (!lastRecs.length) {
-      $('rec-body').innerHTML = `<tr><td colspan="7">No ${esc(modality)} models fit in free RAM on ${esc(node)}.</td></tr>`;
+      $('rec-body').innerHTML = `<tr><td colspan="7">No ${esc(modality)} models fit in free ${mode === 'gpu' ? 'VRAM' : 'RAM'} on ${esc(node)}.</td></tr>`;
       return;
     }
     $('rec-body').innerHTML = lastRecs.map((m, i) => {
@@ -420,8 +487,8 @@
         <tr>
           <td><b>#${i + 1}</b></td>
           <td><b>${esc(m.repo_id)}</b><div class="muted">${esc(m.filename)}</div></td>
-          <td>${esc(m.pipeline_tag)}<div class="muted">${esc(m.engine)}</div></td>
-          <td>${esc(m.size_gb)} GB / ~${esc(m.est_ram_gb)} GB</td>
+          <td>${esc(m.pipeline_tag)}<div class="muted">${esc(m.engine)} / ${esc(m.compute)}</div></td>
+          <td>${esc(m.size_gb)} GB / ~${esc(m.est_ram_gb)} GB ${esc(m.memory_pool)}</td>
           <td>${esc(m.est_speed)}</td>
           <td><span class="badge ${cls}">${esc(m.compat_score)}/100</span></td>
           <td style="display:flex;gap:6px;flex-wrap:wrap">
@@ -440,9 +507,10 @@
       if (launch) {
         const alias = m.filename.split('/').pop().replace(/\.gguf$/i, '').replace(SHARD_RE, '');
         const res = await post(`/api/nodes/${encodeURIComponent(node)}/spawn`, {
-          model_file: m.filename, alias, ctx_size: 4096,
+          model_file: m.filename, alias, ctx_size: 4096, compute: m.compute,
         });
-        toast(`Started ${res.alias} on ${node}:${res.port}`);
+        const where = res.compute === 'gpu' ? `GPU ${(res.gpus || []).join(',')}` : 'CPU';
+        toast(`Started ${res.alias} on ${node}:${res.port} (${where})`);
         await refreshCluster({ form: true });
       }
     } catch (e) { toast('Failed: ' + e.message, true, 12000); }
@@ -456,6 +524,7 @@
         <tr>
           <td>${esc(new Date(x.timestamp * 1000).toLocaleString())}</td>
           <td>${esc(x.node_name)}</td><td>${esc(x.model_alias)}</td><td>${esc(x.modality)}</td>
+          <td><span class="badge ${x.compute === 'gpu' ? 'gpu' : 'cpu'}">${esc((x.compute || 'cpu').toUpperCase())}</span></td>
           <td>${esc(x.prompt_tokens)}</td><td>${esc(x.completion_tokens)}</td>
           <td>${(x.ttft_ms / 1000).toFixed(2)}</td><td>${(x.total_ms / 1000).toFixed(2)}</td>
           <td><b>${esc(x.tokens_per_sec)}</b></td>
@@ -485,8 +554,10 @@
   });
   $('launch-node').addEventListener('change', updateLaunchFiles);
   $('launch-file').addEventListener('change', syncAlias);
+  $('launch-compute').addEventListener('change', updateGpuPickers);
   $('rec-node').addEventListener('change', loadRecommendations);
   $('rec-modality').addEventListener('change', loadRecommendations);
+  $('rec-compute').addEventListener('change', loadRecommendations);
   $('rec-sort').addEventListener('change', loadRecommendations);
 
   refreshCluster({ form: true });

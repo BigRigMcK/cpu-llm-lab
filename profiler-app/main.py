@@ -8,34 +8,20 @@ import socket
 import asyncio
 import sqlite3
 import platform
+import subprocess
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 import httpx
 import docker
 from docker.errors import NotFound, APIError
+from docker.types import DeviceRequest
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from huggingface_hub import HfApi, hf_hub_download
 
-
-#
-# CONFIGURE GPU
-#
-from docker.types import DeviceRequest
-
-GPU_ENABLED = os.getenv("GPU_ENABLED", "false").lower() == "true"
-GPU_DEVICE_IDS = [x.strip() for x in os.getenv("GPU_DEVICE_IDS", "").split(",") if x.strip()]
-N_GPU_LAYERS = os.getenv("N_GPU_LAYERS", "99")
-
-def gpu_device_requests():
-    if not GPU_ENABLED:
-        return None
-    if GPU_DEVICE_IDS:
-        return [DeviceRequest(device_ids=GPU_DEVICE_IDS, capabilities=[["gpu"]])]
-    return [DeviceRequest(count=-1, capabilities=[["gpu"]])]
 
 # =============================================================================
 # CONFIGURATION & CONSTANTS
@@ -45,6 +31,10 @@ NODE_NAME = os.getenv("NODE_NAME", socket.gethostname())
 NODE_HOST_IP = os.getenv("NODE_HOST_IP", "127.0.0.1")
 PROFILER_PORT = int(os.getenv("PROFILER_PORT", "8090"))
 HF_TOKEN = os.getenv("HF_TOKEN") or None
+
+# GPU_ENABLED: "auto" (default, detect via nvidia-smi), "true" (same as auto), "false" (never use GPUs)
+GPU_ENABLED = os.getenv("GPU_ENABLED", "auto").strip().lower()
+N_GPU_LAYERS = os.getenv("N_GPU_LAYERS", "99")
 
 MODELS_DIR = Path(os.getenv("MODELS_DIR", "/models"))
 COMPANIONS_DIR = MODELS_DIR / "companions"
@@ -68,8 +58,12 @@ def resolve_host_models_path() -> str:
 
 
 HOST_MODELS_PATH = resolve_host_models_path()
+
+# CPU and GPU images are separate so a launch can pick either one on the same node.
 LLAMA_IMAGE = os.getenv("LLAMA_IMAGE", "ghcr.io/ggml-org/llama.cpp:server")
+LLAMA_GPU_IMAGE = os.getenv("LLAMA_GPU_IMAGE", "ghcr.io/ggml-org/llama.cpp:server-cuda")
 SD_IMAGE = os.getenv("SD_IMAGE", "cpu-llm-lab-sd-server:latest")
+SD_GPU_IMAGE = os.getenv("SD_GPU_IMAGE", "cpu-llm-lab-sd-server-cuda:latest")
 
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 COMPANIONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -105,7 +99,7 @@ COMPANION_RECIPES = {
     },
 }
 
-app = FastAPI(title="CPU LLM & Diffusion Cluster Lab")
+app = FastAPI(title="LLM & Diffusion Cluster Lab (CPU + GPU)")
 if Path("static").exists():
     app.mount("/static", StaticFiles(directory="static"), name="static")
 
@@ -113,6 +107,72 @@ try:
     docker_client = docker.from_env()
 except Exception:
     docker_client = None
+
+
+# =============================================================================
+# GPU DETECTION & COMPUTE SELECTION
+# =============================================================================
+_gpu_cache: Dict[str, Any] = {"t": 0.0, "v": []}
+
+
+def detect_gpus() -> List[Dict[str, Any]]:
+    """Query nvidia-smi. Works inside the profiler container when the compose file
+    reserves the Nvidia 'utility' capability. Returns [] when no GPU is visible."""
+    if GPU_ENABLED == "false":
+        return []
+    now = time.time()
+    if now - _gpu_cache["t"] < 5.0:
+        return _gpu_cache["v"]
+    gpus: List[Dict[str, Any]] = []
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.free,compute_cap,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True, text=True, timeout=5,
+        )
+        if out.returncode == 0:
+            for line in out.stdout.strip().splitlines():
+                p = [x.strip() for x in line.split(",")]
+                if len(p) < 6:
+                    continue
+                gpus.append({
+                    "index": int(p[0]),
+                    "name": p[1],
+                    "vram_total_gb": round(float(p[2]) / 1024, 2),
+                    "vram_free_gb": round(float(p[3]) / 1024, 2),
+                    "compute_cap": p[4],
+                    "driver": p[5],
+                })
+    except Exception:
+        gpus = []
+    _gpu_cache.update({"t": now, "v": gpus})
+    return gpus
+
+
+def _cap_float(g: Dict[str, Any]) -> float:
+    try:
+        return float(g.get("compute_cap", 0))
+    except Exception:
+        return 0.0
+
+
+def resolve_compute(requested: Optional[str], gpus: List[Dict[str, Any]], gpu_ids: Optional[List[int]]):
+    """Returns (mode, [gpu index strings]); mode is 'cpu' or 'gpu'."""
+    requested = (requested or "auto").strip().lower()
+    if requested == "cpu":
+        return "cpu", []
+    if not gpus:
+        if requested == "gpu":
+            raise HTTPException(status_code=409, detail="GPU requested but no Nvidia GPU is detected on this node")
+        return "cpu", []
+    valid = {g["index"] for g in gpus}
+    ids = [i for i in (gpu_ids or sorted(valid)) if i in valid]
+    if not ids:
+        raise HTTPException(status_code=400, detail=f"Invalid gpu_ids. Detected GPU indexes: {sorted(valid)}")
+    return "gpu", [str(i) for i in ids]
 
 
 # =============================================================================
@@ -146,6 +206,7 @@ def init_db():
             modality TEXT DEFAULT 'chat',
             model_file TEXT NOT NULL,
             extra_args TEXT DEFAULT '{}',
+            compute TEXT DEFAULT 'cpu',
             created_at REAL
         );
 
@@ -155,6 +216,7 @@ def init_db():
             node_name TEXT,
             model_alias TEXT,
             modality TEXT DEFAULT 'chat',
+            compute TEXT DEFAULT 'cpu',
             prompt_tokens INTEGER DEFAULT 0,
             completion_tokens INTEGER DEFAULT 0,
             ttft_ms REAL DEFAULT 0,
@@ -168,8 +230,17 @@ def init_db():
 
     migrations = {
         "nodes": {"last_seen": "REAL", "role": "TEXT DEFAULT 'worker'"},
-        "model_registry": {"engine": "TEXT DEFAULT 'llama'", "modality": "TEXT DEFAULT 'chat'", "extra_args": "TEXT DEFAULT '{}'"},
-        "telemetry_runs": {"modality": "TEXT DEFAULT 'chat'", "error_detail": "TEXT"},
+        "model_registry": {
+            "engine": "TEXT DEFAULT 'llama'",
+            "modality": "TEXT DEFAULT 'chat'",
+            "extra_args": "TEXT DEFAULT '{}'",
+            "compute": "TEXT DEFAULT 'cpu'",
+        },
+        "telemetry_runs": {
+            "modality": "TEXT DEFAULT 'chat'",
+            "error_detail": "TEXT",
+            "compute": "TEXT DEFAULT 'cpu'",
+        },
     }
     for table, cols in migrations.items():
         existing = {row[1] for row in cur.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -198,7 +269,7 @@ init_db()
 
 
 # =============================================================================
-# HARDWARE PROFILER (/proc & /sys)
+# HARDWARE PROFILER (/proc, /sys, nvidia-smi)
 # =============================================================================
 def read_proc_file(rel_path: str) -> str:
     host_p = Path("/host") / rel_path
@@ -246,6 +317,8 @@ def inspect_local_hardware() -> Dict[str, Any]:
     else:
         rec_quant = "Q4_0 (Legacy SIMD)"
 
+    gpus = detect_gpus()
+
     local_models = []
     for p in sorted(MODELS_DIR.rglob("*")):
         if p.is_file() and p.suffix.lower() in (".gguf", ".safetensors", ".ckpt"):
@@ -272,6 +345,10 @@ def inspect_local_hardware() -> Dict[str, Any]:
         "simd_flags": simd_flags,
         "total_ram_gb": total_ram_gb,
         "avail_ram_gb": avail_ram_gb,
+        "gpus": gpus,
+        "gpu_available": bool(gpus),
+        "total_vram_gb": round(sum(g["vram_total_gb"] for g in gpus), 2),
+        "free_vram_gb": round(sum(g["vram_free_gb"] for g in gpus), 2),
         "recommended_threads": physical_cores,
         "recommended_quant": rec_quant,
         "suggested_flags": f"--threads {physical_cores} --ctx-size 4096 --batch-size 512",
@@ -353,6 +430,8 @@ async def api_local_containers():
             "engine": labels.get("cpu_lab.engine", "sd" if c.name.startswith("sd-") else "llama"),
             "alias": labels.get("cpu_lab.alias", c.name),
             "model_file": labels.get("cpu_lab.model_file", ""),
+            "compute": labels.get("cpu_lab.compute", "cpu"),
+            "gpus": labels.get("cpu_lab.gpus", ""),
         })
     return out
 
@@ -414,7 +493,8 @@ def find_free_host_port(start: int = 8081, end: int = 8089) -> int:
             if s.connect_ex(("127.0.0.1", port)) != 0:
                 return port
     raise HTTPException(status_code=409, detail="No free ports in range 8081-8089")
-    
+
+
 def resolve_model_rel(rel: str) -> str:
     clean = rel.lstrip("/")
     if clean.startswith("models/"):
@@ -423,6 +503,7 @@ def resolve_model_rel(rel: str) -> str:
     if MODELS_DIR.resolve() not in p.parents:
         raise HTTPException(status_code=400, detail="Invalid model path")
     return clean
+
 
 class SpawnRequest(BaseModel):
     model_file: Optional[str] = None
@@ -441,6 +522,10 @@ class SpawnRequest(BaseModel):
     cfg_scale: Optional[float] = None
     extra_flags: str = ""
     mmproj_file: Optional[str] = None
+    # --- compute selection ---
+    compute: str = "auto"                 # auto | cpu | gpu
+    gpu_ids: Optional[List[int]] = None   # None = all detected GPUs
+    n_gpu_layers: Optional[int] = None    # None = N_GPU_LAYERS (99 = offload everything that fits)
 
 
 @app.post("/api/local/spawn")
@@ -453,13 +538,16 @@ async def api_local_spawn(req: SpawnRequest):
         raise HTTPException(status_code=422, detail="model_file or filename is required")
 
     clean_rel = resolve_model_rel(target_file)
-    
+
     model_path = MODELS_DIR / clean_rel
     if not model_path.exists():
         raise HTTPException(status_code=404, detail=f"Model not found: {clean_rel}")
 
     hw = inspect_local_hardware()
-    threads = req.threads or hw["recommended_threads"]
+    compute, gpu_idx = resolve_compute(req.compute, hw["gpus"], req.gpu_ids)
+    # With full GPU offload CPU threads matter little; don't hog cores.
+    default_threads = min(4, hw["recommended_threads"]) if compute == "gpu" else hw["recommended_threads"]
+    threads = req.threads or default_threads
     port = req.port or find_free_host_port()
 
     engine = req.engine
@@ -484,6 +572,8 @@ async def api_local_spawn(req: SpawnRequest):
         "cpu_lab.engine": engine,
         "cpu_lab.alias": alias,
         "cpu_lab.model_file": clean_rel,
+        "cpu_lab.compute": compute,
+        "cpu_lab.gpus": ",".join(gpu_idx),
     }
 
     if engine == "sd":
@@ -510,7 +600,7 @@ async def api_local_spawn(req: SpawnRequest):
             cmd.extend(["--t5xxl", t5_path])
         if llm_path:
             cmd.extend(["--llm", llm_path])
-            
+
         defaults = COMPANION_RECIPES.get(family, {}).get("defaults", {}) if family else {}
         steps = req.steps or defaults.get("steps")
         cfg = req.cfg_scale if req.cfg_scale is not None else defaults.get("cfg_scale")
@@ -520,8 +610,10 @@ async def api_local_spawn(req: SpawnRequest):
             cmd.extend(["--cfg-scale", str(cfg)])
         if defaults.get("sampling_method"):
             cmd.extend(["--sampling-method", defaults["sampling_method"]])
-            
-        image = SD_IMAGE
+        if req.extra_flags.strip():
+            cmd.extend(shlex.split(req.extra_flags))
+
+        image = SD_GPU_IMAGE if compute == "gpu" else SD_IMAGE
     else:
         cmd = [
             "-m", f"/models/{clean_rel}",
@@ -532,25 +624,50 @@ async def api_local_spawn(req: SpawnRequest):
             "--threads", str(threads),
             "--batch-size", str(req.batch_size),
             "--metrics",
-            "--split-mode", "layer", 
-            "--tensor-split", "1,1",
         ]
-        if GPU_ENABLED and not any(f in req.extra_flags for f in ("-ngl", "--n-gpu-layers")):
-            cmd.extend(["-ngl", N_GPU_LAYERS])
+        user_has_ngl = any(f in req.extra_flags.split() for f in ("-ngl", "--n-gpu-layers"))
+        if compute == "gpu":
+            if not user_has_ngl:
+                layers = req.n_gpu_layers if req.n_gpu_layers is not None else N_GPU_LAYERS
+                cmd.extend(["-ngl", str(layers)])
+            if len(gpu_idx) > 1:
+                # Multi-GPU only: split layers across cards (tensor-split auto-balances by VRAM).
+                cmd.extend(["--split-mode", "layer"])
+        else:
+            if not user_has_ngl:
+                cmd.extend(["-ngl", "0"])
         if req.mmproj_file:
             mm_rel = resolve_model_rel(req.mmproj_file)
             if (MODELS_DIR / mm_rel).exists():
                 cmd.extend(["--mmproj", f"/models/{mm_rel}"])
         if req.extra_flags.strip():
             cmd.extend(shlex.split(req.extra_flags))
-        image = LLAMA_IMAGE
+        image = LLAMA_GPU_IMAGE if compute == "gpu" else LLAMA_IMAGE
+
+    # SD images are built locally (not pulled), so fail clearly if the right variant is missing.
+    if engine == "sd":
+        try:
+            docker_client.images.get(image)
+        except NotFound:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Image '{image}' is not built on {NODE_NAME} (compute={compute}). Build it first.",
+            )
+        except APIError:
+            pass
+
+    device_requests = (
+        [DeviceRequest(device_ids=gpu_idx, capabilities=[["gpu"]])] if compute == "gpu" else None
+    )
+    environment = {} if compute == "gpu" else {"NVIDIA_VISIBLE_DEVICES": "none"}
 
     try:
         container = docker_client.containers.run(
             image=image,
             name=container_name,
             command=cmd,
-            device_requests=gpu_device_requests(),
+            device_requests=device_requests,
+            environment=environment,
             detach=True,
             restart_policy={"Name": "unless-stopped"},
             ports={"8080/tcp": port},
@@ -567,6 +684,9 @@ async def api_local_spawn(req: SpawnRequest):
         "engine": engine,
         "alias": alias,
         "port": port,
+        "compute": compute,
+        "gpus": gpu_idx,
+        "image": image,
         "endpoint": f"http://{NODE_HOST_IP}:{port}",
         "command": cmd,
     }
@@ -707,8 +827,8 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
     conn = get_db()
     conn.execute(
         """
-        INSERT INTO model_registry (alias, node_name, container_name, port, engine, modality, model_file, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO model_registry (alias, node_name, container_name, port, engine, modality, model_file, compute, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(alias) DO UPDATE SET
             node_name=excluded.node_name,
             container_name=excluded.container_name,
@@ -716,6 +836,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
             engine=excluded.engine,
             modality=excluded.modality,
             model_file=excluded.model_file,
+            compute=excluded.compute,
             created_at=excluded.created_at
         """,
         (
@@ -726,6 +847,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
             res["engine"],
             "image" if res["engine"] == "sd" else "chat",
             target_file,
+            res.get("compute", "cpu"),
             time.time(),
         ),
     )
@@ -759,6 +881,7 @@ async def api_node_container_action(node_name: str, container_name: str, action:
 # =============================================================================
 SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
 
+
 @app.get("/api/hf/inspect")
 async def api_hf_inspect(repo_id: str):
     info = await asyncio.to_thread(
@@ -788,19 +911,33 @@ async def api_hf_inspect(repo_id: str):
         need = round(size + 1.5, 2)
         fit = {}
         for n in nodes:
-            avail = (n.get("hardware") or {}).get("avail_ram_gb", 0)
+            hw = n.get("hardware") or {}
+            avail = hw.get("avail_ram_gb", 0)
             if not n.get("online"):
                 fit[n["name"]] = "OFFLINE"
-            elif avail >= need + 2.0:
-                fit[n["name"]] = f"OPTIMAL ({avail}GB free)"
+                continue
+            if avail >= need + 2.0:
+                ram_txt = f"CPU OPTIMAL ({avail}GB RAM free)"
             elif avail >= need:
-                fit[n["name"]] = f"TIGHT ({avail}GB free)"
+                ram_txt = f"CPU TIGHT ({avail}GB RAM free)"
             else:
-                fit[n["name"]] = f"OOM RISK (needs {need}GB, has {avail}GB)"
+                ram_txt = f"CPU OOM RISK (needs {need}GB, has {avail}GB)"
+            gpus = hw.get("gpus") or []
+            if gpus:
+                vram = round(sum(x["vram_free_gb"] for x in gpus), 2)
+                if need <= vram * 0.92:
+                    gpu_txt = f"GPU FITS ({vram}GB VRAM free)"
+                else:
+                    gpu_txt = f"GPU NO FIT ({vram}GB VRAM free)"
+                fit[n["name"]] = f"{ram_txt} | {gpu_txt}"
+            else:
+                fit[n["name"]] = ram_txt
         out.append({"name": g["name"], "files": g["files"], "size_gb": size,
                     "est_ram_gb": need, "node_fit": fit})
     out.sort(key=lambda x: x["size_gb"])
     return {"repo_id": repo_id, "mmproj": mmproj, "groups": out}
+
+
 @app.get("/api/hf/search")
 async def api_hf_search(q: str = "", modality: str = "chat", limit: int = 25):
     api = HfApi(token=HF_TOKEN)
@@ -840,6 +977,7 @@ async def api_node_recommendations(
     node_name: str,
     modality: str = Query("chat"),
     sort_by: str = Query("compat"),
+    compute: str = Query("auto"),
 ):
     modality_key = modality.lower().strip()
     if modality_key not in MODALITY_PIPELINES:
@@ -851,9 +989,19 @@ async def api_node_recommendations(
         raise HTTPException(status_code=404, detail=f"Node {node_name} offline or missing hardware profile")
 
     hw = node["hardware"]
-    avail_ram = hw["avail_ram_gb"]
     simd = set(hw["simd_flags"])
     cores = hw["physical_cores"]
+    gpus = hw.get("gpus") or []
+
+    mode, _ = resolve_compute(compute, gpus, None)
+    if mode == "gpu":
+        pool = "VRAM"
+        budget = sum(g["vram_free_gb"] for g in gpus)
+        best_cap = max(_cap_float(g) for g in gpus)
+    else:
+        pool = "RAM"
+        budget = hw["avail_ram_gb"]
+        best_cap = 0.0
 
     api = HfApi(token=HF_TOKEN)
     seen_repos = set()
@@ -885,24 +1033,37 @@ async def api_node_recommendations(
             chosen = next((f for f in ggufs if "Q4_K_M" in f.rfilename), None) or ggufs[0]
             size_bytes = getattr(chosen, "size", None) or (4 * 1024 ** 3)
             size_gb = round(size_bytes / (1024 ** 3), 2)
-            overhead_gb = 5.5 if modality_key == "image" else 1.5
-            est_ram_gb = round(size_gb + overhead_gb, 2)
+            if modality_key == "image":
+                overhead_gb = 3.0 if mode == "gpu" else 5.5
+            else:
+                overhead_gb = 1.0 if mode == "gpu" else 1.5
+            est_mem_gb = round(size_gb + overhead_gb, 2)
 
-            if est_ram_gb > avail_ram * 0.92:
+            if est_mem_gb > budget * 0.92:
                 continue
 
-            ram_ratio = est_ram_gb / max(1.0, avail_ram)
-            ram_score = max(5, int(45 * (1.0 - ram_ratio)))
-            simd_score = 35 if ("AVX2" in simd or "AVX512F" in simd) else 20
-            speed_score = min(20, max(4, int((cores / max(1.0, size_gb)) * 8)))
-            compat_score = min(100, ram_score + simd_score + speed_score)
+            ram_ratio = est_mem_gb / max(1.0, budget)
+            mem_score = max(5, int(45 * (1.0 - ram_ratio)))
+            if mode == "gpu":
+                simd_score = 35 if best_cap >= 6.0 else 25   # Pascal (6.x) and newer have fast CUDA kernels
+                speed_score = 20 if est_mem_gb <= budget * 0.8 else 12
+            else:
+                simd_score = 35 if ("AVX2" in simd or "AVX512F" in simd) else 20
+                speed_score = min(20, max(4, int((cores / max(1.0, size_gb)) * 8)))
+            compat_score = min(100, mem_score + simd_score + speed_score)
 
             if modality_key == "image":
                 fam = detect_diffusion_family(f"{repo_id}/{chosen.rfilename}")
                 steps = COMPANION_RECIPES.get(fam, {}).get("defaults", {}).get("steps", 8)
-                est_speed = f"~{max(12, int((size_gb * steps * 2.2) / max(1, cores / 8)))}s / img"
+                if mode == "gpu":
+                    est_speed = f"~{max(3, int(size_gb * steps * 0.6))}s / img"
+                else:
+                    est_speed = f"~{max(12, int((size_gb * steps * 2.2) / max(1, cores / 8)))}s / img"
             else:
-                tok_s = round(max(1.5, (cores * 2.4) / max(1.5, size_gb)), 1)
+                if mode == "gpu":
+                    tok_s = round(max(3.0, 200.0 / max(1.5, size_gb)), 1)
+                else:
+                    tok_s = round(max(1.5, (cores * 2.4) / max(1.5, size_gb)), 1)
                 est_speed = f"~{tok_s} tok/s"
 
             recommendations.append({
@@ -911,8 +1072,10 @@ async def api_node_recommendations(
                 "pipeline_tag": repo_pipeline,
                 "modality": modality_key,
                 "engine": "sd" if modality_key == "image" else "llama",
+                "compute": mode,
+                "memory_pool": pool,
                 "size_gb": size_gb,
-                "est_ram_gb": est_ram_gb,
+                "est_ram_gb": est_mem_gb,
                 "compat_score": compat_score,
                 "est_speed": est_speed,
                 "downloads": downloads,
@@ -949,6 +1112,7 @@ async def discover_active_backends() -> List[Dict[str, Any]]:
                     "engine": c.get("engine", "llama"),
                     "alias": c.get("alias") or c["name"],
                     "container_name": c["name"],
+                    "compute": c.get("compute", "cpu"),
                 })
     return backends
 
@@ -962,7 +1126,7 @@ async def openai_list_models():
             "id": b["alias"],
             "object": "model",
             "created": int(time.time()),
-            "owned_by": f"{b['node_name']}:{b['engine']}",
+            "owned_by": f"{b['node_name']}:{b['engine']}:{b['compute']}",
         })
     return {"object": "list", "data": data}
 
@@ -1010,10 +1174,10 @@ async def openai_chat_completions(request: Request):
                 conn = get_db()
                 conn.execute(
                     """
-                    INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, completion_tokens, ttft_ms, total_ms, tokens_per_sec, status, error_detail)
-                    VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, ?)
+                    INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, compute, completion_tokens, ttft_ms, total_ms, tokens_per_sec, status, error_detail)
+                    VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (run_id, time.time(), target["node_name"], target["alias"], completion_tokens, round(ttft_ms, 1), round(total_ms, 1), tps, status, err_msg),
+                    (run_id, time.time(), target["node_name"], target["alias"], target["compute"], completion_tokens, round(ttft_ms, 1), round(total_ms, 1), tps, status, err_msg),
                 )
                 conn.commit()
                 conn.close()
@@ -1030,10 +1194,10 @@ async def openai_chat_completions(request: Request):
         conn = get_db()
         conn.execute(
             """
-            INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, prompt_tokens, completion_tokens, ttft_ms, total_ms, tokens_per_sec, status)
-            VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, 'ok')
+            INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, compute, prompt_tokens, completion_tokens, ttft_ms, total_ms, tokens_per_sec, status)
+            VALUES (?, ?, ?, ?, 'chat', ?, ?, ?, ?, ?, ?, 'ok')
             """,
-            (run_id, time.time(), target["node_name"], target["alias"], usage.get("prompt_tokens", 0), comp_toks, round(total_ms, 1), round(total_ms, 1), tps),
+            (run_id, time.time(), target["node_name"], target["alias"], target["compute"], usage.get("prompt_tokens", 0), comp_toks, round(total_ms, 1), round(total_ms, 1), tps),
         )
         conn.commit()
         conn.close()
@@ -1049,7 +1213,7 @@ async def openai_images_generations(request: Request):
     if not sd_backends:
         raise HTTPException(
             status_code=503,
-            detail="No running sd-server container found. Spawn an image model on ai-bob or ai-phill first.",
+            detail="No running sd-server container found. Spawn an image model on a node first.",
         )
 
     target = next((b for b in sd_backends if b["alias"] == requested_model), sd_backends[0])
@@ -1067,14 +1231,15 @@ async def openai_images_generations(request: Request):
             conn = get_db()
             conn.execute(
                 """
-                INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, ttft_ms, total_ms, status, error_detail)
-                VALUES (?, ?, ?, ?, 'image', ?, ?, ?, ?)
+                INSERT INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, compute, ttft_ms, total_ms, status, error_detail)
+                VALUES (?, ?, ?, ?, 'image', ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
                     time.time(),
                     target["node_name"],
                     target["alias"],
+                    target["compute"],
                     round(total_ms, 1),
                     round(total_ms, 1),
                     "ok" if r.status_code < 400 else "error",
@@ -1119,4 +1284,4 @@ async def root_dashboard():
     index_file = Path("static/index.html")
     if index_file.exists():
         return index_file.read_text(encoding="utf-8")
-    return "<h1>CPU LLM & Diffusion Cluster Lab</h1><p>API online at /docs</p>"
+    return "<h1>LLM & Diffusion Cluster Lab</h1><p>API online at /docs</p>"
