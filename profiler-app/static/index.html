@@ -35,7 +35,9 @@
     .sub-box-title { font-size: 12px; font-weight: 700; color: #38bdf8; margin-bottom: 4px; }
     details summary { cursor: pointer; color: #94a3b8; font-size: 12px; margin-top: 10px; }
     .muted { color: #94a3b8; font-size: 12px; }
-    pre { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 10px; max-height: 320px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+    .logs-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-top: 16px; margin-bottom: 8px; }
+    .logs-controls { display: flex; align-items: center; gap: 8px; }
+    pre { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 10px; max-height: 320px; overflow: auto; font-size: 12px; white-space: pre-wrap; margin: 0; }
     #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: 420px; }
     .toast { background: #1e293b; border: 1px solid #38bdf8; border-radius: 6px; padding: 10px 14px; font-size: 13px; }
     .toast.error { border-color: #ef4444; }
@@ -216,7 +218,20 @@
       <tbody id="servers-body"></tbody>
     </table>
     <div id="logs-wrap" style="display:none">
-      <h3 id="logs-title" style="margin-top:16px"></h3>
+      <div class="logs-header">
+        <h3 id="logs-title" style="margin:0"></h3>
+        <div class="logs-controls">
+          <label for="logs-interval" class="muted">Auto-refresh:</label>
+          <select id="logs-interval" title="Auto-refresh interval">
+            <option value="5000" selected>5s</option>
+            <option value="10000">10s</option>
+            <option value="30000">30s</option>
+            <option value="0">Off</option>
+          </select>
+          <button data-act="logs-refresh">Refresh Now</button>
+          <button data-act="logs-close">Close</button>
+        </div>
+      </div>
       <pre id="logs-pre"></pre>
     </div>
   </div>
@@ -288,6 +303,8 @@
   let lastRecs = [];
   let lastInspect = null;
   let hfModality = 'chat';
+  let activeLogsTarget = null;
+  let logsTimer = null;
 
   function toast(msg, isError = false, ms = 6000) {
     const el = document.createElement('div');
@@ -520,18 +537,68 @@
     btn.disabled = false;
   }
 
+  // ---------------- Container Logs & Auto-Refresh ----------------
+  async function fetchContainerLogs({ silent = false, scrollBottom = false } = {}) {
+    if (!activeLogsTarget) return;
+    const { node, name } = activeLogsTarget;
+    try {
+      const res = await post(`/api/nodes/${encodeURIComponent(node)}/containers/${encodeURIComponent(name)}/logs`);
+      if (!activeLogsTarget || activeLogsTarget.node !== node || activeLogsTarget.name !== name) return;
+
+      const pre = $('logs-pre');
+      const wasAtBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 30;
+
+      $('logs-wrap').style.display = 'block';
+      $('logs-title').textContent = `Logs: ${name} @ ${node}`;
+      pre.textContent = res.logs || '(empty)';
+
+      if (scrollBottom || wasAtBottom) {
+        pre.scrollTop = pre.scrollHeight;
+      }
+    } catch (e) {
+      if (!silent) toast(`logs failed: ${e.message}`, true);
+    }
+  }
+
+  function resetLogsTimer() {
+    if (logsTimer) {
+      clearInterval(logsTimer);
+      logsTimer = null;
+    }
+    const ms = parseInt($('logs-interval').value, 10);
+    if (activeLogsTarget && ms > 0) {
+      logsTimer = setInterval(() => {
+        if ($('tab-cluster').classList.contains('active') && $('logs-wrap').style.display !== 'none') {
+          fetchContainerLogs({ silent: true });
+        }
+      }, ms);
+    }
+  }
+
+  function closeLogs() {
+    activeLogsTarget = null;
+    if (logsTimer) {
+      clearInterval(logsTimer);
+      logsTimer = null;
+    }
+    $('logs-wrap').style.display = 'none';
+  }
+
   async function containerAction(node, name, op) {
     if (op === 'remove' && !confirm(`Remove container ${name}?`)) return;
+    if (op === 'logs') {
+      activeLogsTarget = { node, name };
+      await fetchContainerLogs({ scrollBottom: true });
+      resetLogsTimer();
+      return;
+    }
     try {
-      const res = await post(`/api/nodes/${encodeURIComponent(node)}/containers/${encodeURIComponent(name)}/${op}`);
-      if (op === 'logs') {
-        $('logs-wrap').style.display = 'block';
-        $('logs-title').textContent = `Logs: ${name} @ ${node}`;
-        $('logs-pre').textContent = res.logs || '(empty)';
-      } else {
-        toast(`${op}: ${name}`);
-        await refreshCluster();
+      await post(`/api/nodes/${encodeURIComponent(node)}/containers/${encodeURIComponent(name)}/${op}`);
+      toast(`${op}: ${name}`);
+      if (op === 'remove' && activeLogsTarget && activeLogsTarget.node === node && activeLogsTarget.name === name) {
+        closeLogs();
       }
+      await refreshCluster();
     } catch (e) { toast(`${op} failed: ${e.message}`, true); }
   }
 
@@ -649,7 +716,7 @@
           <td>${esc(new Date(x.timestamp * 1000).toLocaleString())}</td>
           <td>${esc(x.node_name)}</td><td>${esc(x.model_alias)}</td><td>${esc(x.modality)}</td>
           <td>${esc(x.prompt_tokens)}</td><td>${esc(x.completion_tokens)}</td>
-          <td>${(x.ttft_ms / 1000).toFixed(2)}</td><td>${(x.total_ms / 1000).toFixed(2)}</td>
+          <td>${(x.ttft_ms / 1000).toFixed(2)}</td><td>${(x.total_ms / 1000 / 60).toFixed(2)}</td>
           <td><b>${esc(x.tokens_per_sec)}</b></td>
           <td>${esc(x.status)} ${esc(x.error_detail || '')}</td>
         </tr>`).join('');
@@ -667,6 +734,8 @@
       case 'register-node': registerNode(); break;
       case 'launch': launchServer(b); break;
       case 'ct': containerAction(d.node, d.name, d.op); break;
+      case 'logs-refresh': fetchContainerLogs({ scrollBottom: false }); break;
+      case 'logs-close': closeLogs(); break;
       case 'hf-search': hfSearch(); break;
       case 'inspect': hfInspect(d.repo); break;
       case 'hf-dl': hfDownload(d.node, parseInt(d.group)); break;
@@ -675,6 +744,7 @@
       case 'tele-load': loadTelemetry(); break;
     }
   });
+  $('logs-interval').addEventListener('change', resetLogsTimer);
   $('launch-node').addEventListener('change', updateLaunchFiles);
   $('launch-file').addEventListener('change', syncLaunchModelUI);
   $('rec-node').addEventListener('change', loadRecommendations);
