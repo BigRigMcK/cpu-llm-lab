@@ -2,6 +2,7 @@ import os
 import re
 import time
 import json
+import base64
 import uuid
 import shlex
 import socket
@@ -65,14 +66,19 @@ LLAMA_GPU_IMAGE = os.getenv("LLAMA_GPU_IMAGE", "ghcr.io/ggml-org/llama.cpp:serve
 SD_IMAGE = os.getenv("SD_IMAGE", "cpu-llm-lab-sd-server:latest")
 SD_GPU_IMAGE = os.getenv("SD_GPU_IMAGE", "cpu-llm-lab-sd-server-cuda:latest")
 
+LORAS_DIR = MODELS_DIR / "loras"
+VIDEOS_DIR = DATA_DIR / "videos"
+
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 COMPANIONS_DIR.mkdir(parents=True, exist_ok=True)
+LORAS_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 
 MODALITY_PIPELINES = {
     "chat": ["text-generation"],
     "image": ["text-to-image", "image-to-image", "image-text-to-image"],
-    "video": ["video-text-to-text", "text-to-video", "image-to-video"],
+    "video": ["text-to-video", "image-to-video"],
 }
 
 COMPANION_RECIPES = {
@@ -97,11 +103,28 @@ COMPANION_RECIPES = {
         "llm": ("unsloth/Qwen2.5-VL-7B-Instruct-GGUF", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf", "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"),
         "defaults": {"steps": 8, "cfg_scale": 1.0, "sampling_method": "euler"},
     },
+    # --- Video (Wan). Filenames below are starting points: verify them on Hugging Face if a download 404s. ---
+    "wan2.1": {
+        "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", "wan_2.1_vae.safetensors"),
+        "t5xxl": ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf", "umt5-xxl-encoder-Q4_K_M.gguf"),
+        "defaults": {"steps": 20, "cfg_scale": 6.0, "sampling_method": "euler", "flow_shift": 3.0},
+    },
+    "wan2.2-ti2v": {
+        "vae": ("Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "split_files/vae/wan2.2_vae.safetensors", "wan2.2_vae.safetensors"),
+        "t5xxl": ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf", "umt5-xxl-encoder-Q4_K_M.gguf"),
+        "defaults": {"steps": 20, "cfg_scale": 5.0, "sampling_method": "euler", "flow_shift": 3.0},
+    },
+    "wan2.2": {   # A14B high/low-noise experts; uses the Wan 2.1 VAE
+        "vae": ("Comfy-Org/Wan_2.1_ComfyUI_repackaged", "split_files/vae/wan_2.1_vae.safetensors", "wan_2.1_vae.safetensors"),
+        "t5xxl": ("city96/umt5-xxl-encoder-gguf", "umt5-xxl-encoder-Q4_K_M.gguf", "umt5-xxl-encoder-Q4_K_M.gguf"),
+        "defaults": {"steps": 20, "cfg_scale": 3.5, "sampling_method": "euler", "flow_shift": 3.0},
+    },
 }
 
 app = FastAPI(title="LLM & Diffusion Cluster Lab (CPU + GPU)")
 if Path("static").exists():
     app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/videos", StaticFiles(directory=str(VIDEOS_DIR)), name="videos")
 
 try:
     docker_client = docker.from_env()
@@ -320,12 +343,15 @@ def inspect_local_hardware() -> Dict[str, Any]:
     gpus = detect_gpus()
 
     local_models = []
+    loras = []
     for p in sorted(MODELS_DIR.rglob("*")):
         if p.is_file() and p.suffix.lower() in (".gguf", ".safetensors", ".ckpt"):
             rel = str(p.relative_to(MODELS_DIR))
             size_gb = round(p.stat().st_size / (1024 ** 3), 2)
-            is_companion = rel.startswith("companions/") or "mmproj" in p.name.lower()
-            is_diffusion = any(k in p.name.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan"))
+            is_companion = rel.startswith(("companions/", "loras/")) or "mmproj" in p.name.lower()
+            if rel.startswith("loras/"):
+                loras.append({"filename": rel[len("loras/"):], "size_gb": size_gb})
+            is_diffusion = is_diffusion_name(p.name)
             local_models.append({
                 "filename": rel,
                 "file": rel,
@@ -353,14 +379,34 @@ def inspect_local_hardware() -> Dict[str, Any]:
         "recommended_quant": rec_quant,
         "suggested_flags": f"--threads {physical_cores} --ctx-size 4096 --batch-size 512",
         "local_models": local_models,
+        "loras": loras,
     }
 
 
 # =============================================================================
 # DIFFUSION ARCHITECTURE DETECTION & COMPANION FETCHING
 # =============================================================================
+DIFFUSION_KEYWORDS = ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma")
+WAN_RE = re.compile(r"wan[-_ .]?2")
+
+
+def is_diffusion_name(name: str) -> bool:
+    low = name.lower()
+    return any(k in low for k in DIFFUSION_KEYWORDS) or bool(WAN_RE.search(low))
+
+
+def is_video_family(family: Optional[str]) -> bool:
+    return bool(family) and family.startswith("wan")
+
+
 def detect_diffusion_family(name_hint: str) -> Optional[str]:
     low = name_hint.lower()
+    if WAN_RE.search(low):
+        if "ti2v" in low:
+            return "wan2.2-ti2v"
+        if re.search(r"wan[-_ .]?2[._-]?2", low):
+            return "wan2.2"
+        return "wan2.1"
     if "z-image" in low or "z_image" in low:
         return "z-image"
     if "flux.2" in low or "flux2" in low or "flux-2" in low:
@@ -431,6 +477,7 @@ async def api_local_containers():
             "alias": labels.get("cpu_lab.alias", c.name),
             "model_file": labels.get("cpu_lab.model_file", ""),
             "compute": labels.get("cpu_lab.compute", "cpu"),
+            "modality": labels.get("cpu_lab.modality", ""),
             "gpus": labels.get("cpu_lab.gpus", ""),
         })
     return out
@@ -454,7 +501,7 @@ async def api_local_download(req: DownloadRequest):
                 token=HF_TOKEN,
             )
         companions = {}
-        if req.modality == "image":
+        if req.modality in ("image", "video"):
             fam = detect_diffusion_family(f"{req.repo_id}/{req.filename}")
             if fam:
                 companions = ensure_diffusion_companions(fam)
@@ -526,6 +573,8 @@ class SpawnRequest(BaseModel):
     compute: str = "auto"                 # auto | cpu | gpu
     gpu_ids: Optional[List[int]] = None   # None = all detected GPUs
     n_gpu_layers: Optional[int] = None    # None = N_GPU_LAYERS (99 = offload everything that fits)
+    high_noise_file: Optional[str] = None  # Wan 2.2 A14B: high-noise expert (diffusion_model = low-noise expert)
+    offload_to_cpu: Optional[bool] = None  # None = auto (on for video on GPU)
 
 
 @app.post("/api/local/spawn")
@@ -552,8 +601,7 @@ async def api_local_spawn(req: SpawnRequest):
 
     engine = req.engine
     if not engine:
-        is_diff = any(k in clean_rel.lower() for k in ("flux", "z-image", "z_image", "sdxl", "sd3", "qwen-image", "qwen_image", "chroma", "wan"))
-        engine = "sd" if is_diff else "llama"
+        engine = "sd" if is_diffusion_name(clean_rel) else "llama"
 
     safe_slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", Path(clean_rel).stem).strip("-")[:42]
     alias = req.alias or safe_slug
@@ -576,8 +624,10 @@ async def api_local_spawn(req: SpawnRequest):
         "cpu_lab.gpus": ",".join(gpu_idx),
     }
 
+    is_video = False
     if engine == "sd":
         family = detect_diffusion_family(clean_rel)
+        is_video = is_video_family(family)
         companions = await asyncio.to_thread(ensure_diffusion_companions, family) if family else {}
 
         vae_path = f"/models/{req.vae_file}" if req.vae_file else companions.get("vae")
@@ -610,6 +660,24 @@ async def api_local_spawn(req: SpawnRequest):
             cmd.extend(["--cfg-scale", str(cfg)])
         if defaults.get("sampling_method"):
             cmd.extend(["--sampling-method", defaults["sampling_method"]])
+        if defaults.get("flow_shift") is not None:
+            cmd.extend(["--flow-shift", str(defaults["flow_shift"])])
+        if is_video:
+            cmd.append("--diffusion-fa")
+            if req.high_noise_file:
+                hn_rel = resolve_model_rel(req.high_noise_file)
+                if not (MODELS_DIR / hn_rel).exists():
+                    raise HTTPException(status_code=404, detail=f"High-noise model not found: {hn_rel}")
+                cmd.extend([
+                    "--high-noise-diffusion-model", f"/models/{hn_rel}",
+                    "--high-noise-cfg-scale", str(cfg if cfg is not None else 3.5),
+                    "--high-noise-sampling-method", defaults.get("sampling_method", "euler"),
+                ])
+        offload = req.offload_to_cpu if req.offload_to_cpu is not None else (is_video and compute == "gpu")
+        if offload:
+            cmd.extend(["--offload-to-cpu", "--clip-on-cpu"])
+        if LORAS_DIR.exists():
+            cmd.extend(["--lora-model-dir", "/models/loras"])
         if req.extra_flags.strip():
             cmd.extend(shlex.split(req.extra_flags))
 
@@ -656,6 +724,8 @@ async def api_local_spawn(req: SpawnRequest):
         except APIError:
             pass
 
+    labels["cpu_lab.modality"] = "video" if is_video else ("image" if engine == "sd" else "chat")
+
     device_requests = (
         [DeviceRequest(device_ids=gpu_idx, capabilities=[["gpu"]])] if compute == "gpu" else None
     )
@@ -685,6 +755,7 @@ async def api_local_spawn(req: SpawnRequest):
         "alias": alias,
         "port": port,
         "compute": compute,
+        "modality": labels["cpu_lab.modality"],
         "gpus": gpu_idx,
         "image": image,
         "endpoint": f"http://{NODE_HOST_IP}:{port}",
@@ -845,7 +916,7 @@ async def api_node_spawn(node_name: str, req: SpawnRequest):
             res["container_name"],
             res["port"],
             res["engine"],
-            "image" if res["engine"] == "sd" else "chat",
+            res.get("modality") or ("image" if res["engine"] == "sd" else "chat"),
             target_file,
             res.get("compute", "cpu"),
             time.time(),
@@ -1033,7 +1104,9 @@ async def api_node_recommendations(
             chosen = next((f for f in ggufs if "Q4_K_M" in f.rfilename), None) or ggufs[0]
             size_bytes = getattr(chosen, "size", None) or (4 * 1024 ** 3)
             size_gb = round(size_bytes / (1024 ** 3), 2)
-            if modality_key == "image":
+            if modality_key == "video":
+                overhead_gb = 2.5 if mode == "gpu" else 6.0
+            elif modality_key == "image":
                 overhead_gb = 3.0 if mode == "gpu" else 5.5
             else:
                 overhead_gb = 1.0 if mode == "gpu" else 1.5
@@ -1052,7 +1125,9 @@ async def api_node_recommendations(
                 speed_score = min(20, max(4, int((cores / max(1.0, size_gb)) * 8)))
             compat_score = min(100, mem_score + simd_score + speed_score)
 
-            if modality_key == "image":
+            if modality_key == "video":
+                est_speed = "slow (minutes-hours / clip)"
+            elif modality_key == "image":
                 fam = detect_diffusion_family(f"{repo_id}/{chosen.rfilename}")
                 steps = COMPANION_RECIPES.get(fam, {}).get("defaults", {}).get("steps", 8)
                 if mode == "gpu":
@@ -1071,7 +1146,7 @@ async def api_node_recommendations(
                 "filename": chosen.rfilename,
                 "pipeline_tag": repo_pipeline,
                 "modality": modality_key,
-                "engine": "sd" if modality_key == "image" else "llama",
+                "engine": "sd" if modality_key in ("image", "video") else "llama",
                 "compute": mode,
                 "memory_pool": pool,
                 "size_gb": size_gb,
@@ -1113,6 +1188,7 @@ async def discover_active_backends() -> List[Dict[str, Any]]:
                     "alias": c.get("alias") or c["name"],
                     "container_name": c["name"],
                     "compute": c.get("compute", "cpu"),
+                    "modality": c.get("modality", ""),
                 })
     return backends
 
@@ -1269,6 +1345,182 @@ async def openai_images_edits(request: Request):
     async with httpx.AsyncClient(timeout=None) as client:
         r = await client.post(upstream_url, content=raw_body, headers=headers)
         return JSONResponse(status_code=r.status_code, content=r.json())
+
+
+
+# =============================================================================
+# VIDEO GENERATION (stable-diffusion.cpp native async API: /sdcpp/v1/vid_gen)
+# =============================================================================
+class VideoJobRequest(BaseModel):
+    model: str = ""                      # sd-server alias; blank = first running video/sd backend
+    prompt: str
+    negative_prompt: str = ""
+    width: int = 832
+    height: int = 480
+    video_frames: int = 33               # Wan aligns to 4n+1
+    fps: int = 16
+    steps: Optional[int] = None
+    cfg_scale: Optional[float] = None
+    flow_shift: Optional[float] = None
+    seed: int = -1
+    loras: List[Dict[str, Any]] = []     # [{path, multiplier, is_high_noise}]
+    init_image: Optional[str] = None     # base64, for image-to-video
+    end_image: Optional[str] = None
+    output_format: str = "webm"          # falls back to webp, then avi if the build lacks support
+
+
+async def _video_backend(alias: str) -> Dict[str, Any]:
+    sd = [b for b in await discover_active_backends() if b["engine"] == "sd"]
+    if not sd:
+        raise HTTPException(status_code=503, detail="No running sd-server container. Launch a Wan model on tab 1 first.")
+    if alias:
+        hit = next((b for b in sd if b["alias"] == alias), None)
+        if not hit:
+            raise HTTPException(status_code=404, detail=f"No running sd-server with alias '{alias}'")
+        return hit
+    return next((b for b in sd if b.get("modality") == "video"), sd[0])
+
+
+@app.get("/api/video/backends")
+async def api_video_backends():
+    return [b for b in await discover_active_backends() if b["engine"] == "sd"]
+
+
+@app.get("/api/video/capabilities")
+async def api_video_capabilities(model: str = ""):
+    t = await _video_backend(model)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            caps = (await client.get(f"{t['base_url']}/sdcpp/v1/capabilities")).json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"capabilities request to {t['alias']} failed: {e}")
+    return {
+        "alias": t["alias"],
+        "node": t["node_name"],
+        "supported_modes": caps.get("supported_modes", []),
+        "loras": caps.get("loras", []),
+        "defaults": (caps.get("defaults_by_mode") or {}).get("vid_gen", {}),
+    }
+
+
+@app.post("/api/video/jobs")
+async def api_video_submit(req: VideoJobRequest):
+    t = await _video_backend(req.model)
+    sample: Dict[str, Any] = {}
+    if req.steps:
+        sample["sample_steps"] = req.steps
+    if req.flow_shift is not None:
+        sample["flow_shift"] = req.flow_shift
+    if req.cfg_scale is not None:
+        sample["guidance"] = {"txt_cfg": req.cfg_scale}
+
+    payload: Dict[str, Any] = {
+        "prompt": req.prompt,
+        "negative_prompt": req.negative_prompt,
+        "width": req.width,
+        "height": req.height,
+        "seed": req.seed,
+        "video_frames": req.video_frames,
+        "fps": req.fps,
+        "lora": [
+            {
+                "path": str(l["path"]),
+                "multiplier": float(l.get("multiplier", 1.0)),
+                "is_high_noise": bool(l.get("is_high_noise", False)),
+            }
+            for l in req.loras if l.get("path")
+        ],
+        "vae_tiling_params": {"enabled": True},
+    }
+    if sample:
+        payload["sample_params"] = sample
+    if req.init_image:
+        payload["init_image"] = req.init_image
+    if req.end_image:
+        payload["end_image"] = req.end_image
+
+    formats = [req.output_format] + [f for f in ("webm", "webp", "avi") if f != req.output_format]
+    last = None
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        for fmt in formats:
+            payload["output_format"] = fmt
+            r = await client.post(f"{t['base_url']}/sdcpp/v1/vid_gen", json=payload)
+            if r.status_code == 202:
+                data = r.json()
+                return {"job_id": data["id"], "model": t["alias"], "node": t["node_name"], "output_format": fmt}
+            last = r
+            if not (r.status_code == 400 and "format" in r.text.lower()):
+                break
+    raise HTTPException(status_code=last.status_code, detail=last.text)
+
+
+@app.get("/api/video/jobs/{model}/{job_id}")
+async def api_video_status(model: str, job_id: str):
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+    if not safe:
+        raise HTTPException(status_code=400, detail="Bad job id")
+    for f in VIDEOS_DIR.glob(f"{safe}.*"):
+        return {"status": "completed", "file_url": f"/videos/{f.name}", "output_format": f.suffix[1:]}
+
+    t = await _video_backend(model)
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        r = await client.get(f"{t['base_url']}/sdcpp/v1/jobs/{safe}")
+    if r.status_code in (404, 410):
+        raise HTTPException(status_code=r.status_code, detail="Job not found or expired on the sd-server")
+    job = r.json()
+    out: Dict[str, Any] = {
+        "status": job.get("status"),
+        "progress": job.get("progress"),
+        "queue_position": job.get("queue_position"),
+        "error": job.get("error"),
+    }
+    result = job.get("result") or {}
+    if job.get("status") == "completed" and result.get("b64_json"):
+        ext = re.sub(r"[^a-z0-9]", "", str(result.get("output_format", "webm")).lower()) or "webm"
+        (VIDEOS_DIR / f"{safe}.{ext}").write_bytes(base64.b64decode(result["b64_json"]))
+        total_ms = 0.0
+        if job.get("started") and job.get("completed"):
+            total_ms = float(job["completed"] - job["started"])
+        conn = get_db()
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO telemetry_runs (id, timestamp, node_name, model_alias, modality, compute, ttft_ms, total_ms, status)
+            VALUES (?, ?, ?, ?, 'video', ?, ?, ?, 'ok')
+            """,
+            (safe, time.time(), t["node_name"], t["alias"], t["compute"], total_ms, total_ms),
+        )
+        conn.commit()
+        conn.close()
+        out.update({
+            "file_url": f"/videos/{safe}.{ext}",
+            "output_format": ext,
+            "mime_type": result.get("mime_type"),
+            "fps": result.get("fps"),
+            "frame_count": result.get("frame_count"),
+        })
+    return out
+
+
+@app.post("/api/video/jobs/{model}/{job_id}/cancel")
+async def api_video_cancel(model: str, job_id: str):
+    t = await _video_backend(model)
+    safe = re.sub(r"[^a-zA-Z0-9_-]", "", job_id)
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        r = await client.post(f"{t['base_url']}/sdcpp/v1/jobs/{safe}/cancel")
+    return JSONResponse(status_code=r.status_code, content=r.json())
+
+
+@app.get("/api/video/library")
+async def api_video_library():
+    files = sorted(
+        (f for f in VIDEOS_DIR.iterdir() if f.is_file()),
+        key=lambda f: f.stat().st_mtime, reverse=True,
+    )
+    return [
+        {"name": f.name, "file_url": f"/videos/{f.name}", "size_mb": round(f.stat().st_size / (1024 ** 2), 2),
+         "mtime": f.stat().st_mtime}
+        for f in files[:50]
+    ]
 
 
 @app.get("/api/telemetry")

@@ -26,6 +26,8 @@
     th { background: #0f172a; color: #38bdf8; }
     input, select, button { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; cursor: pointer; }
     input { cursor: text; }
+    textarea { background: #0f172a; color: #e2e8f0; border: 1px solid #475569; padding: 6px 10px; border-radius: 4px; font-family: inherit; }
+    video, .vid-img { max-width: 100%; border-radius: 6px; border: 1px solid #334155; }
     input[type=checkbox] { padding: 0; }
     button:disabled { opacity: .5; cursor: wait; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: white; font-weight: 600; }
@@ -46,6 +48,7 @@
     <button class="tab-btn" data-tab="hf">2. Hugging Face GGUF Researcher</button>
     <button class="tab-btn" data-tab="rec">3. Recommended by Node</button>
     <button class="tab-btn" data-tab="tele">4. Telemetry</button>
+    <button class="tab-btn" data-tab="video">5. Video</button>
   </div>
 
   <!-- TAB 1 -->
@@ -82,6 +85,10 @@
         </select>
         <span id="launch-gpus" class="muted"></span>
         <input id="launch-ngl" type="number" placeholder="GPU layers (blank = all)" style="width:170px" title="llama.cpp -ngl. Lower this to partially offload models larger than VRAM." />
+        <select id="launch-highnoise" title="Wan 2.2 A14B only: high-noise expert (the model above is the low-noise expert)"></select>
+        <select id="launch-offload" title="Keep weights in system RAM and stream to the GPU (needed for video on 8 GB cards)">
+          <option value="">Offload to CPU: auto</option><option value="1">Offload to CPU: on</option><option value="0">Offload to CPU: off</option>
+        </select>
       </div>
       <div class="row-form">
         <input id="launch-port" type="number" placeholder="Port (auto)" style="width:110px" />
@@ -165,6 +172,45 @@
     </table>
   </div>
 
+  <!-- TAB 5 -->
+  <div id="tab-video" class="panel">
+    <div class="card">
+      <h3>Video generation (stable-diffusion.cpp / Wan)</h3>
+      <div class="muted">Launch a Wan model on tab 1 first (it shows as engine sd / video). LoRAs are read from <code>models/loras</code> on the node running it.</div>
+      <div class="row-form">
+        <select id="vid-model"></select>
+        <button data-act="vid-refresh">Refresh models &amp; LoRAs</button>
+      </div>
+      <div class="row-form"><textarea id="vid-prompt" rows="3" cols="90" placeholder="Prompt (include any LoRA trigger words)"></textarea></div>
+      <div class="row-form"><input id="vid-neg" size="90" placeholder="Negative prompt (optional)" /></div>
+      <div class="row-form">
+        <label class="muted">W</label><input id="vid-width" type="number" value="832" style="width:80px" />
+        <label class="muted">H</label><input id="vid-height" type="number" value="480" style="width:80px" />
+        <label class="muted">Frames</label><input id="vid-frames" type="number" value="33" style="width:80px" title="Wan aligns to 4n+1 (33, 49, 81...)" />
+        <label class="muted">FPS</label><input id="vid-fps" type="number" value="16" style="width:70px" />
+        <label class="muted">Steps</label><input id="vid-steps" type="number" placeholder="auto" style="width:70px" />
+        <label class="muted">CFG</label><input id="vid-cfg" type="number" step="0.1" placeholder="auto" style="width:70px" />
+        <label class="muted">Flow shift</label><input id="vid-shift" type="number" step="0.1" placeholder="auto" style="width:70px" />
+        <label class="muted">Seed</label><input id="vid-seed" type="number" value="-1" style="width:90px" />
+        <select id="vid-format"><option value="webm">webm</option><option value="webp">animated webp</option><option value="avi">avi</option></select>
+      </div>
+      <div class="row-form">
+        <label class="muted">Start image (image-to-video)</label><input id="vid-init" type="file" accept="image/*" />
+        <label class="muted">End image (optional)</label><input id="vid-end" type="file" accept="image/*" />
+      </div>
+      <h3 style="margin-top:14px">LoRAs</h3>
+      <div id="vid-loras" class="muted">Refresh to list LoRAs.</div>
+      <div class="row-form">
+        <button class="primary" id="vid-btn" data-act="vid-generate">Generate</button>
+        <button class="danger" id="vid-cancel" data-act="vid-cancel" style="display:none">Cancel job</button>
+        <span id="vid-status" class="muted"></span>
+      </div>
+    </div>
+    <div id="vid-result"></div>
+    <h3>Library</h3>
+    <div id="vid-library" class="muted"></div>
+  </div>
+
   <div id="toasts"></div>
 
 <script>
@@ -221,6 +267,7 @@
     $('tab-' + id).classList.add('active');
     if (id === 'tele') loadTelemetry();
     if (id === 'rec') loadRecommendations();
+    if (id === 'video') { vidRefresh(); vidLibrary(); }
   }
 
   // ---------------- Cluster ----------------
@@ -248,7 +295,8 @@
           <div><b>RAM:</b> ${esc(hw.avail_ram_gb ?? 0)} GB free / ${esc(hw.total_ram_gb ?? 0)} GB total</div>
           <div><b>GPU:</b><div style="margin-left:8px">${gpuHtml}</div></div>
           <div><b>Rec quant:</b> ${esc(hw.recommended_quant || 'N/A')}</div>
-          <div class="muted" style="margin-top:6px"><b>Local models:</b><br>${files}</div>` :
+          <div class="muted" style="margin-top:6px"><b>Local models:</b><br>${files}</div>
+          <div class="muted" style="margin-top:4px"><b>LoRAs (models/loras):</b> ${esc((hw.loras || []).map(l => l.filename).join(', ') || 'none')}</div>` :
           `<div class="muted">${esc(n.error || 'Agent unreachable')}</div>`}
         </div>`;
     }).join('');
@@ -270,7 +318,7 @@
         <tr>
           <td>${esc(n.name)}</td>
           <td><b>${esc(c.alias)}</b><div class="muted">${esc(c.model_file || '')}</div></td>
-          <td>${esc(c.engine)}</td>
+          <td>${esc(c.engine)}${c.modality ? ' / ' + esc(c.modality) : ''}</td>
           <td>${computeBadge(c)}</td>
           <td>${esc(url)}</td>
           <td><span class="badge ${running ? 'ok' : 'err'}">${esc(c.status)}</span></td>
@@ -311,6 +359,8 @@
     const projectors = all.filter(m => m.filename.toLowerCase().includes('mmproj'));
     setOptions($('launch-mmproj'),
       [['', 'No projector']].concat(projectors.map(m => [m.filename, m.filename])), false);
+    setOptions($('launch-highnoise'),
+      [['', 'No high-noise model']].concat(models.map(m => [m.filename, m.filename])), false);
     updateGpuPickers();
     syncAlias();
   }
@@ -383,6 +433,8 @@
         compute,
         gpu_ids: compute === 'cpu' || !picked.length ? null : picked,
         n_gpu_layers: $('launch-ngl').value === '' ? null : parseInt($('launch-ngl').value),
+        high_noise_file: $('launch-highnoise').value || null,
+        offload_to_cpu: $('launch-offload').value === '' ? null : $('launch-offload').value === '1',
       });
       const where = res.compute === 'gpu' ? `GPU ${(res.gpus || []).join(',')}` : 'CPU';
       toast(`Started ${res.alias} on ${node}:${res.port} (${where})`);
@@ -533,6 +585,124 @@
     } catch (e) { toast('Telemetry failed: ' + e.message, true); }
   }
 
+  // ---------------- Video ----------------
+  let vidLoras = [];
+  let vidJob = null;
+
+  const fileB64 = f => new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1]);
+    r.onerror = rej;
+    r.readAsDataURL(f);
+  });
+
+  function renderVidLoras() {
+    $('vid-loras').innerHTML = vidLoras.length ? vidLoras.map((l, i) => `
+      <div class="vl-row" data-i="${i}" style="margin:4px 0">
+        <label><input type="checkbox" class="vl-on"> ${esc(l.display_path || l.name)}</label>
+        &nbsp;strength <input type="number" class="vl-mult" step="0.05" value="1.0" style="width:70px">
+        <label class="muted"><input type="checkbox" class="vl-hn"> high-noise expert only</label>
+      </div>`).join('') : 'No LoRAs found. Put .safetensors files in models/loras on the node, then Refresh.';
+  }
+
+  async function vidRefresh() {
+    try {
+      const bs = await api('/api/video/backends');
+      setOptions($('vid-model'),
+        bs.length ? bs.map(b => [b.alias, `${b.alias} (${b.node_name}, ${b.compute})`]) : [['', '-- no sd-server running --']]);
+      if (!bs.length) { vidLoras = []; renderVidLoras(); return; }
+      const caps = await api('/api/video/capabilities?model=' + encodeURIComponent($('vid-model').value));
+      vidLoras = caps.loras || [];
+      const d = caps.defaults || {};
+      if (d.width) $('vid-width').value = d.width;
+      if (d.height) $('vid-height').value = d.height;
+      if (d.video_frames) $('vid-frames').value = d.video_frames;
+      if (d.fps) $('vid-fps').value = d.fps;
+      renderVidLoras();
+      if (!(caps.supported_modes || []).includes('vid_gen')) {
+        toast('This model does not advertise video generation (vid_gen). Is it a Wan/video checkpoint?', true, 9000);
+      }
+    } catch (e) { toast('Video refresh failed: ' + e.message, true); }
+  }
+
+  function showVideo(s) {
+    const u = esc(s.file_url);
+    let media;
+    if (s.output_format === 'webm') media = `<video controls loop autoplay src="${u}"></video>`;
+    else if (s.output_format === 'webp') media = `<img class="vid-img" src="${u}">`;
+    else media = '<div class="muted">AVI cannot play in browsers; download it below.</div>';
+    $('vid-result').innerHTML = `<div class="card">${media}<div style="margin-top:8px"><a href="${u}" download style="color:#38bdf8">Download ${esc(s.output_format)}</a>${s.frame_count ? ` <span class="muted">(${esc(s.frame_count)} frames @ ${esc(s.fps)} fps)</span>` : ''}</div></div>`;
+  }
+
+  async function vidLibrary() {
+    try {
+      const list = await api('/api/video/library');
+      $('vid-library').innerHTML = list.map(f =>
+        `<div><a href="${esc(f.file_url)}" target="_blank" style="color:#38bdf8">${esc(f.name)}</a> <span class="muted">${esc(f.size_mb)} MB, ${esc(new Date(f.mtime * 1000).toLocaleString())}</span></div>`
+      ).join('') || 'No videos yet.';
+    } catch (e) { /* ignore */ }
+  }
+
+  async function vidPoll(job) {
+    while (vidJob && vidJob.job_id === job.job_id) {
+      await new Promise(r => setTimeout(r, 4000));
+      const s = await api(`/api/video/jobs/${encodeURIComponent(job.model)}/${encodeURIComponent(job.job_id)}`);
+      const p = s.progress || {};
+      $('vid-status').textContent =
+        `${s.status}${p.stage ? ' - ' + p.stage + (p.detail ? '/' + p.detail : '') : ''}` +
+        `${p.total ? ` ${p.completed}/${p.total} ${p.unit || ''}` : ''} (${Math.round((p.elapsed_ms || 0) / 1000)}s)`;
+      if (s.file_url) { showVideo(s); vidLibrary(); return; }
+      if (s.status === 'failed' || s.status === 'cancelled') {
+        throw new Error((s.error && s.error.message) || s.status);
+      }
+    }
+  }
+
+  async function vidGenerate(btn) {
+    const prompt = $('vid-prompt').value.trim();
+    if (!prompt) { toast('Enter a prompt', true); return; }
+    const loras = [...document.querySelectorAll('.vl-row')]
+      .filter(r => r.querySelector('.vl-on').checked)
+      .map(r => ({
+        path: vidLoras[+r.dataset.i].path,
+        multiplier: parseFloat(r.querySelector('.vl-mult').value) || 1.0,
+        is_high_noise: r.querySelector('.vl-hn').checked,
+      }));
+    const num = id => ($(id).value === '' ? null : Number($(id).value));
+    btn.disabled = true;
+    $('vid-cancel').style.display = '';
+    try {
+      const initF = $('vid-init').files[0], endF = $('vid-end').files[0];
+      const job = await post('/api/video/jobs', {
+        model: $('vid-model').value,
+        prompt,
+        negative_prompt: $('vid-neg').value,
+        width: num('vid-width'), height: num('vid-height'),
+        video_frames: num('vid-frames'), fps: num('vid-fps'),
+        steps: num('vid-steps'), cfg_scale: num('vid-cfg'), flow_shift: num('vid-shift'),
+        seed: num('vid-seed') ?? -1,
+        loras,
+        init_image: initF ? await fileB64(initF) : null,
+        end_image: endF ? await fileB64(endF) : null,
+        output_format: $('vid-format').value,
+      });
+      vidJob = job;
+      $('vid-status').textContent = `Queued ${job.job_id} on ${job.node} (${job.output_format})`;
+      await vidPoll(job);
+    } catch (e) { toast('Video failed: ' + e.message, true, 12000); $('vid-status').textContent = ''; }
+    vidJob = null;
+    btn.disabled = false;
+    $('vid-cancel').style.display = 'none';
+  }
+
+  async function vidCancel() {
+    if (!vidJob) return;
+    try {
+      await post(`/api/video/jobs/${encodeURIComponent(vidJob.model)}/${encodeURIComponent(vidJob.job_id)}/cancel`);
+      toast('Cancel requested');
+    } catch (e) { toast('Cancel failed: ' + e.message, true); }
+  }
+
   // ---------------- Wiring ----------------
   document.addEventListener('click', e => {
     const tab = e.target.closest('[data-tab]');
@@ -550,6 +720,9 @@
       case 'rec-load': loadRecommendations(); break;
       case 'rec-dl': recDownload(parseInt(d.idx), !!d.launch); break;
       case 'tele-load': loadTelemetry(); break;
+      case 'vid-refresh': vidRefresh(); break;
+      case 'vid-generate': vidGenerate(b); break;
+      case 'vid-cancel': vidCancel(); break;
     }
   });
   $('launch-node').addEventListener('change', updateLaunchFiles);
@@ -559,6 +732,7 @@
   $('rec-modality').addEventListener('change', loadRecommendations);
   $('rec-compute').addEventListener('change', loadRecommendations);
   $('rec-sort').addEventListener('change', loadRecommendations);
+  $('vid-model').addEventListener('change', vidRefresh);
 
   refreshCluster({ form: true });
   setInterval(() => {
