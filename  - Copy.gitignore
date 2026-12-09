@@ -1,0 +1,9 @@
+.env
+models/
+data/
+__pycache__/
+*.pyc
+*.db
+searxng/limiter.toml
+searxng/uwsgi.ini
+
